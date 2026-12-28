@@ -1,15 +1,16 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Column, DateTime, String, UUID, ForeignKey, JSON, text
+from sqlalchemy import JSON, Column, DateTime, ForeignKey, String, Uuid, text
+
 from cognee.infrastructure.databases.relational import Base
 
 
 class DatasetDatabase(Base):
     __tablename__ = "dataset_database"
 
-    owner_id = Column(UUID, ForeignKey("principals.id", ondelete="CASCADE"), index=True)
+    owner_id = Column(Uuid, ForeignKey("principals.id", ondelete="CASCADE"), index=True)
     dataset_id = Column(
-        UUID, ForeignKey("datasets.id", ondelete="CASCADE"), primary_key=True, index=True
+        Uuid, ForeignKey("datasets.id", ondelete="CASCADE"), primary_key=True, index=True
     )
 
     vector_database_name = Column(String, unique=False, nullable=False)
@@ -26,6 +27,17 @@ class DatasetDatabase(Base):
 
     vector_database_key = Column(String, unique=False, nullable=True)
     graph_database_key = Column(String, unique=False, nullable=True)
+
+    # Cognee release that last touched these databases (informational/audit only).
+    cognee_version = Column(String, unique=False, nullable=True)
+
+    # Last-applied data-migration revision for this dataset's database pair
+    # (one Alembic-style chain covers graph + vector + relational-ledger
+    # changes). NULL means "no recorded revision" -> all migrations run.
+    migration_revision = Column(String, unique=False, nullable=True)
+    # Why the last migration attempt failed (NULL when healthy). Written by the
+    # runner on failure, cleared on success; surfaced by `cognee-cli current`.
+    migration_last_error = Column(String, unique=False, nullable=True)
 
     # configuration details for different database types. This would make it more flexible to add new database types
     # without changing the database schema.

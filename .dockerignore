@@ -7,8 +7,9 @@ tools
 assets
 notebooks
 cognee-frontend
+cognee-connectors
 
-.dlt
+examples/python/.dlt
 .venv
 .github
 

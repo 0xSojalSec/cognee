@@ -1,48 +1,60 @@
-import os
-import sys
-import subprocess
-from pathlib import Path
-import importlib.resources as pkg_resources
+"""Compatibility shim — migration orchestration lives in
+``cognee.modules.migrations.startup``.
 
-# Assuming your package is named 'cognee' and the migrations are under 'cognee/alembic'
-# This is a placeholder for the path logic.
-MIGRATIONS_PACKAGE = "cognee"
-MIGRATIONS_DIR_NAME = "alembic"
+``run_migrations`` here is the public ``cognee.run_migrations()`` entry point, which
+brings the relational, graph and vector stores up to the current Cognee version.
+
+This module is imported by ``cognee/__init__.py`` at package-import time, so
+it must stay dependency-free: the real implementations are imported lazily
+inside each function (the modules tree pulls in ORM models and database
+factories that cannot load during package import).
+"""
+
+
+async def run_relational_migrations():
+    """Relational (Alembic) schema migrations only. See ``modules.migrations.startup``.
+
+    Upgrades the configured relational database to the Alembic head. Alembic runs in a
+    worker thread of this process, so a database location set programmatically (for
+    example with ``cognee.config.system_root_directory(...)``) is the one migrated.
+    Unlike ``run_migrations``, this does not migrate graph or vector data, does not take
+    the global migration lock, and ignores ``ENABLE_AUTO_MIGRATIONS``.
+
+    Raises:
+        MigrationError: The Alembic upgrade failed.
+    """
+    from cognee.modules.migrations.startup import run_relational_migrations
+
+    return await run_relational_migrations()
 
 
 async def run_migrations():
+    """All migrations (relational + graph/vector revision chains). See
+    ``modules.migrations.startup``.
+
+    The relational schema is upgraded first, or built from the migration chain for a
+    fresh database; then every graph and vector database runs its pending revisions.
+    The whole sequence runs under one global migration lock, so concurrent processes
+    take turns. The API server start and the first write call in a process (``add()``,
+    ``cognify()``, ``remember()``, ``improve()`` or ``memify()``) already run this; call
+    it explicitly to migrate before other work.
+
+    It runs at most once per process: after a clean run, later calls return ``[]``
+    immediately, and a run with failures is retried on the next call. With
+    ``ENABLE_AUTO_MIGRATIONS=false`` it does nothing and returns ``[]``;
+    ``cognee-cli upgrade`` migrates regardless of that flag.
+
+    Returns:
+        list[str]: Identifiers of graph and vector databases whose migration failed
+        (dataset ids, or a label such as ``"global"`` for the shared stores). An empty
+        list means none of them failed. Write paths such as ``cognify()`` raise
+        ``MigrationError`` instead of writing into a failed database; inspect the
+        recorded error with ``cognee-cli current``.
+
+    Raises:
+        MigrationError: The relational (Alembic) upgrade failed. Relational failures
+        are raised, not returned in the list.
     """
-    Finds the Alembic configuration within the installed package and
-    programmatically executes 'alembic upgrade head'.
-    """
-    # 1. Locate the base path of the installed package.
-    # This reliably finds the root directory of the installed 'cognee' package.
-    # We look for the parent of the 'migrations' directory.
-    package_root = str(pkg_resources.files(MIGRATIONS_PACKAGE))
+    from cognee.modules.migrations.startup import run_migrations as _run
 
-    # 2. Define the paths for config and scripts
-    alembic_ini_path = os.path.join(package_root, "alembic.ini")
-    script_location_path = os.path.join(package_root, MIGRATIONS_DIR_NAME)
-
-    if not os.path.exists(alembic_ini_path):
-        raise FileNotFoundError(
-            f"Error: alembic.ini not found at expected locations for package '{MIGRATIONS_PACKAGE}'."
-        )
-    if not os.path.exists(script_location_path):
-        raise FileNotFoundError(
-            f"Error: Migrations directory not found at expected locations for package '{MIGRATIONS_PACKAGE}'."
-        )
-
-    migration_result = subprocess.run(
-        ["python", "-m", "alembic", "upgrade", "head"],
-        capture_output=True,
-        text=True,
-        cwd=Path(package_root),
-    )
-
-    if migration_result.returncode != 0:
-        migration_output = migration_result.stderr + migration_result.stdout
-        print(f"Migration failed with unexpected error: {migration_output}")
-        sys.exit(1)
-
-    print("Migration completed successfully.")
+    return await _run()

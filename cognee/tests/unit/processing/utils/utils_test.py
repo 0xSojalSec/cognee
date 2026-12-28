@@ -1,13 +1,14 @@
 import os
 import tempfile
-import pytest
-from unittest.mock import patch, mock_open
 from io import BytesIO
-from uuid import uuid4
 from pathlib import Path
+from unittest.mock import mock_open, patch
+from uuid import uuid4
 
-from cognee.root_dir import ensure_absolute_path
+import pytest
+
 from cognee.infrastructure.files.utils.get_file_content_hash import get_file_content_hash
+from cognee.root_dir import ensure_absolute_path
 from cognee.shared.utils import get_anonymous_id
 
 
@@ -71,3 +72,7 @@ async def test_root_dir_absolute_paths():
     # Test with None path
     with pytest.raises(ValueError, match="cannot be None"):
         ensure_absolute_path(None)
+
+    # Object-store roots pass unchanged
+    for remote_root in ("s3://bucket/cognee/data", "az://box/cognee/data"):
+        assert ensure_absolute_path(remote_root) == remote_root

@@ -1,16 +1,18 @@
 import asyncio
 import inspect
 import os
+from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import singledispatch, wraps
-from typing import Any, Callable, Optional
+from typing import Any
 from uuid import UUID
 
+from cognee import __version__ as cognee_version
 from cognee.infrastructure.databases.cache.config import get_cache_config
 from cognee.infrastructure.databases.cache.get_cache_engine import get_cache_engine
+from cognee.shared.dict_keys import unique_string_keys
 from cognee.shared.exceptions import UsageLoggerError
 from cognee.shared.logging_utils import get_logger
-from cognee import __version__ as cognee_version
 
 logger = get_logger("usage_logger")
 
@@ -24,20 +26,21 @@ def _sanitize_value(value: Any) -> Any:
             return f"<cannot be serialized: {type(value).__name__}>"
         return str_repr
     except Exception:
+        logger.debug("Falling back after error in _sanitize_value", exc_info=True)
         return f"<cannot be serialized: {type(value).__name__}>"
 
 
 @_sanitize_value.register(type(None))
 def _(value: None) -> None:
     """Handle None values - returns None as-is."""
-    return None
+    return
 
 
 @_sanitize_value.register(str)
 @_sanitize_value.register(int)
 @_sanitize_value.register(float)
 @_sanitize_value.register(bool)
-def _(value: str | int | float | bool) -> str | int | float | bool:
+def _(value: str | float | bool) -> str | int | float | bool:
     """Handle primitive types - returns value as-is since they're JSON-serializable."""
     return value
 
@@ -63,12 +66,17 @@ def _(value: list | tuple) -> list:
 
 @_sanitize_value.register(dict)
 def _(value: dict) -> dict:
-    """Recursively sanitize dictionary keys and values."""
-    sanitized = {}
-    for k, v in value.items():
-        key_str = k if isinstance(k, str) else _sanitize_dict_key(k)
-        sanitized[key_str] = _sanitize_value(v)
-    return sanitized
+    """Recursively sanitize dictionary keys and values.
+
+    Keys that convert to the same string keep both values: the key that already
+    was a string keeps its name, the other gets a ``_2``, ``_3``, ... suffix.
+    """
+    items = list(value.items())
+    keys = unique_string_keys(
+        [k if isinstance(k, str) else _sanitize_dict_key(k) for k, _ in items],
+        [isinstance(k, str) for k, _ in items],
+    )
+    return {key: _sanitize_value(v) for key, (_, v) in zip(keys, items, strict=True)}
 
 
 def _sanitize_dict_key(key: Any) -> str:
@@ -86,6 +94,7 @@ def _get_param_names(func: Callable) -> list[str]:
     try:
         return list(inspect.signature(func).parameters.keys())
     except Exception:
+        logger.debug("Falling back to [] after error in _get_param_names", exc_info=True)
         return []
 
 
@@ -99,10 +108,19 @@ def _get_param_defaults(func: Callable) -> dict[str, Any]:
                 defaults[param_name] = param.default
         return defaults
     except Exception:
+        logger.debug("Falling back to {} after error in _get_param_defaults", exc_info=True)
         return {}
 
 
-def _extract_user_id(args: tuple, kwargs: dict, param_names: list[str]) -> Optional[str]:
+def _get_callable_name(func: Callable) -> str:
+    """Return a stable display name for functions and callable objects."""
+    name = getattr(func, "__name__", None)
+    if isinstance(name, str):
+        return name
+    return func.__class__.__name__
+
+
+def _extract_user_id(args: tuple, kwargs: dict, param_names: list[str]) -> str | None:
     """Extract user_id from function arguments if available."""
     try:
         if "user" in kwargs and kwargs["user"] is not None:
@@ -117,6 +135,7 @@ def _extract_user_id(args: tuple, kwargs: dict, param_names: list[str]) -> Optio
                     return str(user.id)
         return None
     except Exception:
+        logger.debug("Falling back to None after error in _extract_user_id", exc_info=True)
         return None
 
 
@@ -148,15 +167,15 @@ def _extract_parameters(args: tuple, kwargs: dict, param_names: list[str], func:
 async def _log_usage_async(
     function_name: str,
     log_type: str,
-    user_id: Optional[str],
+    user_id: str | None,
     parameters: dict,
     result: Any,
     success: bool,
-    error: Optional[str],
+    error: str | None,
     duration_ms: float,
     start_time: datetime,
     end_time: datetime,
-):
+) -> None:
     """Asynchronously log function usage to Redis.
 
     Args:
@@ -221,11 +240,69 @@ async def _log_usage_async(
             ttl=config.usage_logging_ttl,
         )
         logger.info(f"Successfully logged usage for {function_name} (user_id={user_id})")
-    except Exception as e:
-        logger.error(f"Failed to log usage for {function_name}: {str(e)}", exc_info=True)
+    except Exception:
+        logger.exception(f"Failed to log usage for {function_name}")
 
 
-def log_usage(function_name: Optional[str] = None, log_type: str = "function"):
+def _is_streaming_response(result: Any) -> bool:
+    """A response whose body is produced after the handler returns.
+
+    Duck-typed rather than importing starlette here: this module is shared and
+    has no other web-framework dependency.
+    """
+    return hasattr(result, "body_iterator")
+
+
+def _wrap_streaming_result(result: Any, emit, function_name: str):
+    """Defer usage logging to the end of a streaming body.
+
+    Returns the response with a wrapped iterator, or ``None`` if it is not a
+    streaming response. The stream's own duration and outcome are what get
+    logged — a client disconnect included, since that cancels the iterator.
+    """
+    if not _is_streaming_response(result):
+        return None
+
+    inner = result.body_iterator
+
+    async def _logged():
+        success = True
+        error = None
+        try:
+            async for chunk in inner:
+                yield chunk
+        except BaseException as streaming_error:  # logged, then re-raised
+            success = False
+            error = str(streaming_error) or type(streaming_error).__name__
+            raise
+        finally:
+            # Closing the wrapped iterator explicitly. A disconnect that lands
+            # while the consumer is suspended in send() never reaches `inner`,
+            # so its own cleanup — which is where a streaming endpoint releases
+            # per-request resources — would never run.
+            aclose = getattr(inner, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except BaseException:  # cleanup must not mask the outcome
+                    logger.debug("Failed to close streaming body", exc_info=True)
+            # Shielded because the common ending is a client disconnect, which
+            # cancels this scope: an unshielded await would be cancelled at its
+            # first suspension point and the record would be lost precisely for
+            # the requests most worth recording. BaseException, not Exception,
+            # for the same reason — CancelledError is not an Exception.
+            try:
+                await asyncio.shield(asyncio.ensure_future(emit(None, success, error)))
+            except BaseException:
+                logger.exception(
+                    f"Failed to log usage for {function_name}",
+                )
+
+    result.body_iterator = _logged()
+    return result
+
+
+def log_usage(function_name: str | None = None, log_type: str = "function"):
     """
     Decorator to log function usage to Redis.
 
@@ -260,8 +337,11 @@ def log_usage(function_name: Optional[str] = None, log_type: str = "function"):
         """
         if not inspect.iscoroutinefunction(func):
             raise UsageLoggerError(
-                f"@log_usage requires an async function. Got {func.__name__} which is not async."
+                f"@log_usage requires an async function. Got {_get_callable_name(func)} "
+                "which is not async."
             )
+
+        resolved_function_name = function_name or _get_callable_name(func)
 
         @wraps(func)
         async def async_wrapper(*args, **kwargs):
@@ -297,35 +377,49 @@ def log_usage(function_name: Optional[str] = None, log_type: str = "function"):
             success = True
             error = None
 
+            def _emit(logged_result, logged_success, logged_error):
+                end_time = datetime.now(timezone.utc)
+                return _log_usage_async(
+                    function_name=resolved_function_name,
+                    log_type=log_type,
+                    user_id=user_id,
+                    parameters=parameters,
+                    result=logged_result,
+                    success=logged_success,
+                    error=logged_error,
+                    duration_ms=(end_time - start_time).total_seconds() * 1000,
+                    start_time=start_time,
+                    end_time=end_time,
+                )
+
+            deferred_to_stream = False
+
             try:
                 result = await func(*args, **kwargs)
+                streamed = _wrap_streaming_result(result, _emit, resolved_function_name)
+                if streamed is not None:
+                    # A streaming response returns before the work happens, so
+                    # logging here would record every stream as an instant
+                    # success returning an unserializable object — and a failure
+                    # mid-stream as success. Logging is deferred to the end of
+                    # the body instead, where the real duration and outcome are.
+                    deferred_to_stream = True
+                    return streamed
                 return result
             except Exception as e:
                 success = False
                 error = str(e)
                 raise
             finally:
-                end_time = datetime.now(timezone.utc)
-                duration_ms = (end_time - start_time).total_seconds() * 1000
-
-                try:
-                    await _log_usage_async(
-                        function_name=function_name or func.__name__,
-                        log_type=log_type,
-                        user_id=user_id,
-                        parameters=parameters,
-                        result=result,
-                        success=success,
-                        error=error,
-                        duration_ms=duration_ms,
-                        start_time=start_time,
-                        end_time=end_time,
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"Failed to log usage for {function_name or func.__name__}: {str(e)}",
-                        exc_info=True,
-                    )
+                # Skipped when the body iterator took over the logging; a bare
+                # return here would discard an in-flight exception.
+                if not deferred_to_stream:
+                    try:
+                        await _emit(result, success, error)
+                    except Exception:
+                        logger.exception(
+                            f"Failed to log usage for {resolved_function_name}",
+                        )
 
         return async_wrapper
 

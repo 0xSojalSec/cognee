@@ -1,5 +1,5 @@
-from typing import List, Protocol, Any
 from abc import abstractmethod
+from typing import Any, Protocol
 
 
 class TokenizerInterface(Protocol):
@@ -9,7 +9,7 @@ class TokenizerInterface(Protocol):
     """
 
     @abstractmethod
-    def extract_tokens(self, text: str) -> List[Any]:
+    def extract_tokens(self, text: str) -> list[Any]:
         """
         Extract tokens from the given text.
 
@@ -36,6 +36,19 @@ class TokenizerInterface(Protocol):
             - int: The total count of tokens in the input text.
         """
         raise NotImplementedError
+
+    @property
+    def model_input_limit(self) -> int | None:
+        """How many tokens the model this tokenizer belongs to accepts, when the
+        tokenizer knows it (a HuggingFace tokenizer does); None otherwise."""
+        return None
+
+    @property
+    def special_tokens(self) -> int:
+        """How many special tokens the model adds around one text, when the
+        tokenizer knows it (a HuggingFace tokenizer does); 0 otherwise. Text is
+        counted without them, while a provider's context length includes them."""
+        return 0
 
     @abstractmethod
     def decode_single_token(self, token: int) -> str:

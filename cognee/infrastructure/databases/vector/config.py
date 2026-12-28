@@ -1,10 +1,13 @@
+import json
 import os
-import pydantic
-from pathlib import Path
 from functools import lru_cache
+from pathlib import Path
+
+import pydantic
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cognee.base_config import get_base_config
+from cognee.infrastructure.files.storage.remote_storage import is_remote_path
 from cognee.root_dir import ensure_absolute_path
 
 
@@ -32,15 +35,80 @@ class VectorConfig(BaseSettings):
     vector_db_username: str = ""
     vector_db_password: str = ""
     vector_db_host: str = ""
+    vector_db_subprocess_enabled: bool = True
+    vector_pool_args: str | None = None
+    # pgvector only: the number of hash partitions a new collection's table is
+    # created with. 1 = one plain table, the layout of every collection created while
+    # that was the default. See PGVectorAdapter.create_collection.
+    pgvector_collection_partitions: int = pydantic.Field(default=16, ge=1)
+    # Rows per vector write (one upsert per batch), ``VECTOR_WRITE_BATCH_SIZE``. Kept
+    # apart from the embedding request size: EmbeddingGateway embeds a batch larger
+    # than one request in provider-sized requests under the shared request concurrency
+    # limit. 128 measured best on pgvector (fewer statements and commits); larger
+    # batches stopped paying off and cost memory.
+    # Not part of ``to_dict()``, which only carries the engine-construction settings.
+    vector_write_batch_size: int = pydantic.Field(default=128, gt=0)
+    # Collection name -> length of its vectors, ``VECTOR_COLLECTION_DIMENSIONS`` (JSON),
+    # for collections that keep only the first numbers of each vector. Empty: every
+    # collection keeps the embedding model's length. See ``collection_vector_length``.
+    # Not part of ``to_dict()``: it does not change which engine is built.
+    vector_collection_dimensions: dict[str, int] = pydantic.Field(default_factory=dict)
 
-    model_config = SettingsConfigDict(env_file=".env", extra="allow")
+    model_config = SettingsConfigDict(extra="allow")
+
+    @pydantic.model_validator(mode="after")
+    def fill_derived(self):
+        # Note: When the vector provider is pgvector, automatically use the pgvector
+        # dataset handler instead of the default lancedb one. This mirrors the same
+        # pattern used in GraphConfig for postgres → postgres_graph.
+        provider = self.vector_db_provider.lower()
+        self.vector_db_provider = provider
+        vector_dataset_database_handler = self.vector_dataset_database_handler.lower()
+        self.vector_dataset_database_handler = vector_dataset_database_handler
+        if provider == "pgvector" and vector_dataset_database_handler in ("lancedb", "pgvector"):
+            self.vector_dataset_database_handler = "pgvector"
+        elif provider == "turso" and vector_dataset_database_handler in ("lancedb", "turso"):
+            self.vector_dataset_database_handler = "turso"
+        return self
+
+    @pydantic.field_validator("vector_collection_dimensions")
+    @classmethod
+    def check_collection_dimensions(cls, lengths: dict[str, int]) -> dict[str, int]:
+        """Refuse an entry that cannot name a collection or a length below 1.
+
+        Whether a length fits the embedding model is checked when a vector engine is
+        built (``require_collection_lengths_apply``): the model is known there.
+        """
+        from .collection_vector_length import check_collection_dimensions_setting
+
+        check_collection_dimensions_setting(lengths)
+        return lengths
+
+    @pydantic.model_validator(mode="after")
+    def parse_vector_pool_args(self):
+        if self.vector_pool_args and isinstance(self.vector_pool_args, str):
+            try:
+                parsed = json.loads(self.vector_pool_args)
+            except json.JSONDecodeError as e:
+                raise ValueError(
+                    f"VECTOR_POOL_ARGS must be valid JSON: {e.msg} (line {e.lineno}, column {e.colno})"
+                ) from e
+            if isinstance(parsed, dict):
+                # Stored as sorted tuple for hashability (cache key compatibility).
+                self.vector_pool_args = tuple(sorted(parsed.items()))
+            else:
+                raise ValueError("VECTOR_POOL_ARGS must be a JSON string representing a dictionary")
+        return self
 
     @pydantic.model_validator(mode="after")
     def validate_paths(self):
         base_config = get_base_config()
 
-        # If vector_db_url is provided and is not a path skip checking if path is absolute (as it can also be a url)
-        if self.vector_db_url and Path(self.vector_db_url).exists():
+        if (
+            self.vector_db_url
+            and not is_remote_path(self.vector_db_url)
+            and Path(self.vector_db_url).exists()
+        ):
             # Relative path to absolute
             self.vector_db_url = ensure_absolute_path(
                 self.vector_db_url,
@@ -49,6 +117,12 @@ class VectorConfig(BaseSettings):
             # Default path
             databases_directory_path = os.path.join(base_config.system_root_directory, "databases")
             self.vector_db_url = os.path.join(databases_directory_path, "cognee.lancedb")
+
+        import sys
+
+        if sys.platform == "win32" and self.vector_db_url and "://" not in self.vector_db_url:
+            if os.path.isabs(self.vector_db_url) and not self.vector_db_url.startswith("\\\\?\\"):
+                self.vector_db_url = "\\\\?\\" + os.path.normpath(self.vector_db_url)
 
         return self
 
@@ -71,6 +145,7 @@ class VectorConfig(BaseSettings):
             "vector_db_username": self.vector_db_username,
             "vector_db_password": self.vector_db_password,
             "vector_db_host": self.vector_db_host,
+            "vector_db_subprocess_enabled": self.vector_db_subprocess_enabled,
         }
 
 

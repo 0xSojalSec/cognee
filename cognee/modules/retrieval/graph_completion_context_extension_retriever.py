@@ -1,15 +1,13 @@
 import asyncio
-from typing import Optional, List, Type, Any
+
+from cognee.base_config import get_base_config
 from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge
-from cognee.shared.logging_utils import get_logger
 from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
-from cognee.modules.retrieval.utils.completion import generate_completion, summarize_text
-from cognee.modules.retrieval.utils.session_cache import (
-    save_conversation_history,
-    get_conversation_history,
-)
-from cognee.context_global_variables import session_user
-from cognee.infrastructure.databases.cache.config import CacheConfig
+from cognee.modules.retrieval.utils.completion import generate_completion_batch
+from cognee.modules.retrieval.utils.query_state import QueryState
+from cognee.modules.retrieval.utils.resolved_context import user_resolution_scope
+from cognee.modules.retrieval.utils.validate_queries import validate_retriever_input
+from cognee.shared.logging_utils import get_logger
 
 logger = get_logger()
 
@@ -24,16 +22,20 @@ class GraphCompletionContextExtensionRetriever(GraphCompletionRetriever):
         self,
         user_prompt_path: str = "graph_context_for_question.txt",
         system_prompt_path: str = "answer_simple_question.txt",
-        system_prompt: Optional[str] = None,
-        top_k: Optional[int] = 5,
-        node_type: Optional[Type] = None,
-        node_name: Optional[List[str]] = None,
-        save_interaction: bool = False,
-        wide_search_top_k: Optional[int] = 100,
-        triplet_distance_penalty: Optional[float] = 3.5,
+        system_prompt: str | None = None,
+        top_k: int | None = 5,
+        node_type: type | None = None,
+        node_name: list[str] | None = None,
+        node_name_filter_operator: str = "OR",
+        wide_search_top_k: int | None = 100,
+        triplet_distance_penalty: float | None = 6.5,
+        feedback_influence: float = get_base_config().default_feedback_influence,
         context_extension_rounds: int = 4,
-        session_id: Optional[str] = None,
-        response_model: Type = str,
+        session_id: str | None = None,
+        response_model: type = str,
+        neighborhood_depth: int | None = None,
+        neighborhood_seed_top_k: int | None = 10,
+        include_references: bool = False,
     ):
         super().__init__(
             user_prompt_path=user_prompt_path,
@@ -41,19 +43,23 @@ class GraphCompletionContextExtensionRetriever(GraphCompletionRetriever):
             top_k=top_k,
             node_type=node_type,
             node_name=node_name,
-            save_interaction=save_interaction,
+            node_name_filter_operator=node_name_filter_operator,
             system_prompt=system_prompt,
             wide_search_top_k=wide_search_top_k,
             triplet_distance_penalty=triplet_distance_penalty,
+            feedback_influence=feedback_influence,
             session_id=session_id,
             response_model=response_model,
+            neighborhood_depth=neighborhood_depth,
+            neighborhood_seed_top_k=neighborhood_seed_top_k,
+            include_references=include_references,
         )
-
-        # context_extension_rounds: The maximum number of rounds to extend the context with
-        # new triplets before halting. (default 4)
         self.context_extension_rounds = context_extension_rounds
 
-    async def get_retrieved_objects(self, query: str) -> List[Edge]:
+    @user_resolution_scope()
+    async def get_retrieved_objects(
+        self, query: str | None = None, query_batch: list[str] | None = None
+    ) -> list[Edge] | list[list[Edge]]:
         """
         Extends the context for a given query by retrieving related triplets and generating new
         completions based on them.
@@ -71,104 +77,66 @@ class GraphCompletionContextExtensionRetriever(GraphCompletionRetriever):
         --------
             - List[Edge]: A list of retrieved triplet edges relevant to the query.
         """
+        validate_retriever_input(query, query_batch, self._use_session_cache())
 
-        triplets = await self.get_triplets(query)
-        context_text = await self.resolve_edges_to_text(triplets)
-        round_idx = 1
+        # Normalize single query to batch for uniform processing
+        effective_batch = [query] if query else query_batch
 
-        while round_idx <= self.context_extension_rounds:
-            prev_size = len(triplets)
+        triplets_batch = await self.get_triplets_batch(effective_batch)
+        if not triplets_batch:
+            return []
 
-            logger.info(
-                f"Context extension: round {round_idx} - generating next graph locational query."
-            )
-            completion = await generate_completion(
-                query=query,
-                context=context_text,
-                user_prompt_path=self.user_prompt_path,
-                system_prompt_path=self.system_prompt_path,
-                system_prompt=self.system_prompt,
-            )
+        context_batch = await asyncio.gather(
+            *[self.resolve_edges_to_text(t) for t in triplets_batch]
+        )
+        states = {
+            q: QueryState(t, c) for q, t, c in zip(effective_batch, triplets_batch, context_batch)
+        }
 
-            triplets += await self.get_triplets(completion)
-            triplets = list(set(triplets))
-            context_text = await self.resolve_edges_to_text(triplets)
-
-            num_triplets = len(triplets)
-
-            if num_triplets == prev_size:
-                logger.info(
-                    f"Context extension: round {round_idx} – no new triplets found; stopping early."
-                )
+        for _ in range(self.context_extension_rounds):
+            if all(s.done for s in states.values()):
+                logger.info("Context extension: all queries converged; stopping early.")
                 break
+            await self._run_extension_round(states)
 
-            logger.info(
-                f"Context extension: round {round_idx} - "
-                f"number of unique retrieved triplets: {num_triplets}"
-            )
+        return self._collect_triplets(states, query, effective_batch)
 
-            round_idx += 1
+    # -- Extension round logic --
 
-        return triplets
+    async def _run_extension_round(self, states: dict):
+        """Run one extension round: generate completions, fetch new triplets, check convergence."""
+        active_queries = [q for q, s in states.items() if not s.done]
+        active_contexts = [states[q].context_text for q in active_queries]
+        prev_sizes = [len(states[q].triplets) for q in active_queries]
 
-    async def get_completion_from_context(
-        self,
-        query: str,
-        retrieved_objects: List[Edge],
-        context: str,
-    ) -> List[Any]:
-        """
-        Returns a human readable answer based on the provided query and extended context derived from the retrieved objects.
+        # Use current completions as new search queries
+        completions = await generate_completion_batch(
+            query_batch=active_queries,
+            context=active_contexts,
+            user_prompt_path=self.user_prompt_path,
+            system_prompt_path=self.system_prompt_path,
+            system_prompt=self.system_prompt,
+        )
 
-        Returns:
-        --------
+        new_triplets_batch = await self.get_triplets_batch(list(completions))
+        for q, new_triplets in zip(active_queries, new_triplets_batch):
+            states[q].merge_triplets(new_triplets)
 
-            - List[str]: A list containing the generated answer based on the query and the
-              extended context.
-        """
+        context_batch = await asyncio.gather(
+            *[self.resolve_edges_to_text(states[q].triplets) for q in active_queries]
+        )
+        for q, context, prev_size in zip(active_queries, context_batch, prev_sizes):
+            states[q].context_text = context
+            states[q].check_convergence(prev_size)
 
-        # Check if we need to generate context summary for caching
-        cache_config = CacheConfig()
-        user = session_user.get()
-        user_id = getattr(user, "id", None)
-        session_save = user_id and cache_config.caching
+        sizes = [len(states[q].triplets) for q in active_queries]
+        logger.info(f"Context extension: unique triplets per query: {sizes}")
 
-        if session_save:
-            conversation_history = await get_conversation_history(session_id=self.session_id)
-
-            context_summary, completion = await asyncio.gather(
-                summarize_text(context),
-                generate_completion(
-                    query=query,
-                    context=context,
-                    user_prompt_path=self.user_prompt_path,
-                    system_prompt_path=self.system_prompt_path,
-                    system_prompt=self.system_prompt,
-                    conversation_history=conversation_history,
-                    response_model=self.response_model,
-                ),
-            )
-        else:
-            completion = await generate_completion(
-                query=query,
-                context=context,
-                user_prompt_path=self.user_prompt_path,
-                system_prompt_path=self.system_prompt_path,
-                system_prompt=self.system_prompt,
-                response_model=self.response_model,
-            )
-
-        if self.save_interaction and context and retrieved_objects and completion:
-            await self.save_qa(
-                question=query, answer=completion, context=context, triplets=retrieved_objects
-            )
-
-        if session_save:
-            await save_conversation_history(
-                query=query,
-                context_summary=context_summary,
-                answer=completion,
-                session_id=self.session_id,
-            )
-
-        return [completion]
+    @staticmethod
+    def _collect_triplets(
+        states: dict, query: str | None, query_batch: list[str]
+    ) -> list[Edge] | list[list[Edge]]:
+        """Extract final triplet lists from states."""
+        if query:
+            return states[query].triplets
+        return [states[q].triplets for q in query_batch]

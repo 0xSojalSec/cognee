@@ -1,19 +1,23 @@
 """Integration tests for usage logger with real Redis components."""
 
-import os
-import pytest
 import asyncio
+import logging
+import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from uuid import UUID
 from unittest.mock import patch
+from uuid import UUID
 
-from cognee.shared.usage_logger import log_usage
+import pytest
+
 from cognee.infrastructure.databases.cache.config import get_cache_config
 from cognee.infrastructure.databases.cache.get_cache_engine import (
-    get_cache_engine,
     create_cache_engine,
+    get_cache_engine,
 )
+from cognee.shared.usage_logger import log_usage
+
+logger = logging.getLogger(__name__)
 
 
 @pytest.fixture
@@ -22,7 +26,6 @@ def usage_logging_config():
     original_env = os.environ.copy()
     os.environ["USAGE_LOGGING"] = "true"
     os.environ["CACHE_BACKEND"] = "redis"
-    os.environ["CACHE_HOST"] = "localhost"
     os.environ["CACHE_PORT"] = "6379"
     get_cache_config.cache_clear()
     create_cache_engine.cache_clear()
@@ -53,9 +56,11 @@ def redis_adapter():
     """Real RedisAdapter instance for testing."""
     from cognee.infrastructure.databases.cache.redis.RedisAdapter import RedisAdapter
 
+    host = os.getenv("CACHE_HOST")
     try:
-        yield RedisAdapter(host="localhost", port=6379, log_key="test_usage_logs")
+        yield RedisAdapter(host=host, port=6379, log_key="test_usage_logs")
     except Exception as e:
+        logger.debug("Ignoring exception in redis_adapter", exc_info=True)
         pytest.skip(f"Redis not available: {e}")
 
 

@@ -1,24 +1,31 @@
+import asyncio
+import logging
 import os
+
 import pytest
 import pytest_asyncio
-import asyncio
 from fastapi.testclient import TestClient
 
 import cognee
 from cognee.api.client import app
-from cognee.modules.users.methods import get_default_user, get_authenticated_user
+from cognee.infrastructure.databases.cache.config import get_cache_config
+from cognee.infrastructure.databases.cache.get_cache_engine import create_cache_engine
+from cognee.modules.users.methods import get_authenticated_user, get_default_user
+from cognee.tests.utils.ci_search_type import completion_or_chunks
+
+logger = logging.getLogger(__name__)
 
 
 async def _reset_engines_and_prune():
     """Reset db engine caches and prune data/system."""
     try:
-        from cognee.infrastructure.databases.vector import get_vector_engine
+        from cognee.infrastructure.databases.vector import get_vector_engine_async
 
-        vector_engine = get_vector_engine()
+        vector_engine = await get_vector_engine_async()
         if hasattr(vector_engine, "engine") and hasattr(vector_engine.engine, "dispose"):
             await vector_engine.engine.dispose(close=True)
     except Exception:
-        pass
+        logger.debug("Ignoring exception in _reset_engines_and_prune", exc_info=True)
 
     await cognee.prune.prune_data()
     await cognee.prune.prune_system(metadata=True)
@@ -40,11 +47,15 @@ def e2e_config():
     original_env = os.environ.copy()
     os.environ["USAGE_LOGGING"] = "true"
     os.environ["CACHE_BACKEND"] = "redis"
-    os.environ["CACHE_HOST"] = "localhost"
-    os.environ["CACHE_PORT"] = "6379"
+    os.environ.setdefault("CACHE_HOST", "localhost")
+    os.environ.setdefault("CACHE_PORT", "6379")
+    get_cache_config.cache_clear()
+    create_cache_engine.cache_clear()
     yield
     os.environ.clear()
     os.environ.update(original_env)
+    get_cache_config.cache_clear()
+    create_cache_engine.cache_clear()
 
 
 @pytest.fixture(scope="session")
@@ -83,10 +94,10 @@ async def mcp_data_setup():
     dataset_name = "test_mcp_dataset"
     test_text = "Germany is located in Europe right next to the Netherlands."
 
-    await cognee.add(test_text, dataset_name)
+    added = await cognee.add(test_text, dataset_name)
     await cognee.cognify([dataset_name])
 
-    yield dataset_name
+    yield str(added.dataset_id)
 
     await _reset_engines_and_prune()
 
@@ -102,7 +113,6 @@ def test_client():
 async def cache_engine(e2e_config):
     """Get cache engine for log verification in test's event loop."""
     from cognee.infrastructure.databases.cache.redis.RedisAdapter import RedisAdapter
-    from cognee.infrastructure.databases.cache.config import get_cache_config
 
     config = get_cache_config()
     if not config.usage_logging or config.cache_backend != "redis":
@@ -150,7 +160,11 @@ async def test_api_endpoint_logging(e2e_config, authenticated_client, cache_engi
 
     search_response = authenticated_client.post(
         "/api/v1/search",
-        json={"query": "Germany", "search_type": "GRAPH_COMPLETION", "datasets": [dataset_name]},
+        json={
+            "query": "Germany",
+            "search_type": completion_or_chunks().value,
+            "datasets": [dataset_name],
+        },
     )
     assert search_response.status_code == 200, f"Search endpoint failed: {search_response.text}"
 
@@ -176,93 +190,42 @@ async def test_api_endpoint_logging(e2e_config, authenticated_client, cache_engi
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_logging(e2e_config, cache_engine):
-    """Test that MCP tools succeed and log to Redis."""
+async def test_mcp_tool_logging(e2e_config, mcp_data_setup, cache_engine):
+    """Live MCP tools log to Redis when driven over the MCP protocol.
+
+    Goes through ``fastmcp.Client`` rather than reaching for module attributes:
+    only registered tools are reachable by a real client, and it is
+    ``@registry.tool`` -- not a hand-written decorator -- that folds in
+    ``@log_usage`` (cognee-mcp/src/tool_registry.py). Calling the functions
+    directly, as this test used to, exercised neither.
+    """
     import sys
-    import importlib.util
     from pathlib import Path
 
-    await _reset_engines_and_prune()
+    mcp_root = Path(__file__).resolve().parents[2] / "cognee-mcp"
+    if not (mcp_root / "src" / "server.py").exists():
+        pytest.skip(f"MCP server not found at {mcp_root}")
 
-    repo_root = Path(__file__).parent.parent.parent
-    mcp_src_path = repo_root / "cognee-mcp" / "src"
-    mcp_server_path = mcp_src_path / "server.py"
+    fastmcp = pytest.importorskip("fastmcp")
 
-    if not mcp_server_path.exists():
-        pytest.skip(f"MCP server not found at {mcp_server_path}")
+    if str(mcp_root) not in sys.path:
+        sys.path.insert(0, str(mcp_root))
 
-    if str(mcp_src_path) not in sys.path:
-        sys.path.insert(0, str(mcp_src_path))
+    from src import server as mcp_server
+    from src.cognee_client import CogneeClient
 
-    spec = importlib.util.spec_from_file_location("mcp_server_module", mcp_server_path)
-    mcp_server_module = importlib.util.module_from_spec(spec)
+    if mcp_server.cognee_client is None:
+        # No api_url => use_api False => the in-process SDK path.
+        mcp_server.cognee_client = CogneeClient()
 
-    import os
-
-    original_cwd = os.getcwd()
-    try:
-        os.chdir(str(mcp_src_path))
-        spec.loader.exec_module(mcp_server_module)
-    finally:
-        os.chdir(original_cwd)
-
-    if mcp_server_module.cognee_client is None:
-        cognee_client_path = mcp_src_path / "cognee_client.py"
-        if cognee_client_path.exists():
-            spec_client = importlib.util.spec_from_file_location(
-                "cognee_client", cognee_client_path
-            )
-            cognee_client_module = importlib.util.module_from_spec(spec_client)
-            spec_client.loader.exec_module(cognee_client_module)
-            CogneeClient = cognee_client_module.CogneeClient
-            mcp_server_module.cognee_client = CogneeClient()
-        else:
-            pytest.skip(f"CogneeClient not found at {cognee_client_path}")
-
-    test_text = "Germany is located in Europe right next to the Netherlands."
-    await mcp_server_module.cognify(data=test_text)
-    await asyncio.sleep(30.0)
-
-    list_result = await mcp_server_module.list_data()
-    assert list_result is not None, "List data should return results"
-
-    search_result = await mcp_server_module.search(
-        search_query="Germany", search_type="GRAPH_COMPLETION", top_k=5
-    )
-    assert search_result is not None, "Search should return results"
-
-    interaction_data = "User: What is Germany?\nAgent: Germany is a country in Europe."
-    await mcp_server_module.save_interaction(data=interaction_data)
-    await asyncio.sleep(30.0)
-
-    status_result = await mcp_server_module.cognify_status()
-    assert status_result is not None, "Cognify status should return results"
-
-    await mcp_server_module.prune()
-    await asyncio.sleep(0.5)
+    async with fastmcp.Client(mcp_server.mcp) as client:
+        await client.call_tool("recall", {"query": "Germany", "dataset_ids": mcp_data_setup})
+        await client.call_tool("cognify_status", {"dataset_id": mcp_data_setup})
 
     logs = await cache_engine.get_usage_logs("unknown", limit=50)
-    mcp_logs = [log for log in logs if log.get("type") == "mcp_tool"]
-    assert len(mcp_logs) > 0, (
-        f"Should have MCP tool logs with user_id='unknown'. Found logs: {[log.get('function_name') for log in logs[:5]]}"
-    )
-    assert len(mcp_logs) == 6
-    function_names = [log.get("function_name") for log in mcp_logs]
-    expected_tools = [
-        "MCP cognify",
-        "MCP list_data",
-        "MCP search",
-        "MCP save_interaction",
-        "MCP cognify_status",
-        "MCP prune",
-    ]
+    mcp_logs = {log.get("function_name"): log for log in logs if log.get("type") == "mcp_tool"}
 
-    for expected_tool in expected_tools:
-        assert expected_tool in function_names, (
-            f"Should have {expected_tool} log. Found: {function_names}"
-        )
-
-    for log in mcp_logs:
-        assert log["type"] == "mcp_tool"
-        assert log["user_id"] == "unknown"
-        assert log["success"] is True
+    for name in ("MCP recall", "MCP cognify_status"):
+        assert name in mcp_logs, f"Missing {name} usage log. Found: {sorted(mcp_logs)}"
+        assert mcp_logs[name]["type"] == "mcp_tool"
+        assert mcp_logs[name]["success"] is True

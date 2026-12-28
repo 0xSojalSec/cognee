@@ -17,7 +17,7 @@
 #### Prepare release
 1. Set the project version that will be released in [pyproject.toml](https://github.com/topoteretes/cognee/blob/dev/pyproject.toml#L4)
 2. Update `uv.lock` with `uv lock` lock command
-3. Create a PR with the changes mentioned above to `dev` and merge it.
+3. Create a PR with the changes mentioned above to `main` and merge it.
 
 #### Perform Release
 1. Go to [Release action](https://github.com/topoteretes/cognee/actions/workflows/release.yml)

@@ -1,32 +1,74 @@
-import os
-from typing import Callable, List, Optional, Type, Tuple
+from collections.abc import Callable
 
-from cognee.modules.retrieval.base_retriever import BaseRetriever
-
+from cognee.base_config import get_base_config
+from cognee.context_global_variables import session_user
 from cognee.modules.engine.models.node_set import NodeSet
-from cognee.modules.retrieval.triplet_retriever import TripletRetriever
-from cognee.modules.search.types import SearchType
-from cognee.modules.search.operations import select_search_type
-from cognee.modules.search.exceptions import UnsupportedSearchTypeError
+from cognee.modules.retrieval.agentic_retriever import AgenticRetriever
+from cognee.modules.retrieval.base_retriever import BaseRetriever
+from cognee.modules.retrieval.bm25_retriever import BM25ChunksRetriever
+from cognee.modules.retrieval.broad_retriever import (
+    BROAD_BATCH_MB,
+    BROAD_CONTEXT_TOKENS,
+    BROAD_STORE_MB,
+    BroadRetriever,
+)
 
 # Retrievers
-from cognee.modules.retrieval.user_qa_feedback import UserQAFeedback
 from cognee.modules.retrieval.chunks_retriever import ChunksRetriever
-from cognee.modules.retrieval.summaries_retriever import SummariesRetriever
-from cognee.modules.retrieval.completion_retriever import CompletionRetriever
-from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
-from cognee.modules.retrieval.temporal_retriever import TemporalRetriever
+from cognee.modules.retrieval.code_retriever import CodeRetriever
 from cognee.modules.retrieval.coding_rules_retriever import CodingRulesRetriever
-from cognee.modules.retrieval.jaccard_retrival import JaccardChunksRetriever
-from cognee.modules.retrieval.graph_summary_completion_retriever import (
-    GraphSummaryCompletionRetriever,
-)
-from cognee.modules.retrieval.graph_completion_cot_retriever import GraphCompletionCotRetriever
+from cognee.modules.retrieval.completion_retriever import CompletionRetriever
+from cognee.modules.retrieval.cypher_search_retriever import CypherSearchRetriever
+from cognee.modules.retrieval.exceptions.exceptions import QueryValidationError
 from cognee.modules.retrieval.graph_completion_context_extension_retriever import (
     GraphCompletionContextExtensionRetriever,
 )
-from cognee.modules.retrieval.cypher_search_retriever import CypherSearchRetriever
+from cognee.modules.retrieval.graph_completion_cot_retriever import GraphCompletionCotRetriever
+from cognee.modules.retrieval.graph_completion_decomposition_retriever import (
+    GraphCompletionDecompositionRetriever,
+)
+from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
+from cognee.modules.retrieval.graph_report_retriever import GraphReportRetriever
+from cognee.modules.retrieval.graph_summary_completion_retriever import (
+    GraphSummaryCompletionRetriever,
+)
+from cognee.modules.retrieval.hybrid_decomposition_retriever import (
+    DEFAULT_DECOMPOSITION_PROMPT_PATH,
+    DEFAULT_MAX_SUBQUERIES,
+    HybridDecompositionRetriever,
+)
+from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.natural_language_retriever import NaturalLanguageRetriever
+from cognee.modules.retrieval.skills_retriever import SkillsRetriever
+from cognee.modules.retrieval.summaries_retriever import SummariesRetriever
+from cognee.modules.retrieval.temporal_hybrid_retriever import TemporalHybridRetriever
+from cognee.modules.search.exceptions import SearchTypeDisabledError, UnsupportedSearchTypeError
+from cognee.modules.search.methods.node_name_scope import (
+    lucky_search_types,
+    reject_unsupported_node_name,
+)
+from cognee.modules.search.operations import select_search_type
+from cognee.modules.search.search_type_policy import CYPHER_SEARCH_TYPES, cypher_queries_allowed
+from cognee.modules.search.types import SearchType
+from cognee.modules.search.types.SearchType import DEPRECATED_SEARCH_TYPES
+from cognee.shared.logging_utils import get_logger
+
+logger = get_logger()
+
+# Returned to the caller: says what to change, without detailing the risk.
+CYPHER_DISABLED_MESSAGE = "{search_type} search is disabled by default for security reasons."
+CYPHER_DISABLED_REMEDIATION = (
+    "Set the environment variable ALLOW_CYPHER_QUERY=true, and only do so when every user "
+    "of this deployment is trusted."
+)
+
+# Logged on the server only.
+CYPHER_DISABLED_LOG_MESSAGE = (
+    "Rejected a {search_type} search because ALLOW_CYPHER_QUERY is not enabled. Raw Cypher "
+    "lets any user with read access to a dataset run arbitrary queries against the graph "
+    "database, up to remote code execution on the server. Set ALLOW_CYPHER_QUERY=true only "
+    "when every user of this deployment is trusted."
+)
 
 
 async def get_search_type_retriever_instance(
@@ -46,28 +88,105 @@ async def get_search_type_retriever_instance(
     Returns:
 
     """
+    # A deprecated type is resolved, with its warning, by search() / recall();
+    # this covers callers that reach the factory directly.
+    query_type = DEPRECATED_SEARCH_TYPES.get(query_type, query_type)
     # Transform retriever specific config if empty to avoid None checks later
     retriever_specific_config = kwargs.get("retriever_specific_config")
     if retriever_specific_config is None:
         retriever_specific_config = {}
 
     # Extract common defaults with fallback values from kwargs
-    top_k = kwargs.get("top_k", 10)
+    top_k = kwargs.get("top_k", 15)
+    if top_k is not None and top_k <= 0:
+        raise QueryValidationError(message="top_k must be a positive integer.")
     system_prompt_path = kwargs.get("system_prompt_path", "answer_simple_question.txt")
     system_prompt = kwargs.get("system_prompt")
     node_type = kwargs.get("node_type", NodeSet)
     node_name = kwargs.get("node_name")
-    save_interaction = kwargs.get("save_interaction", False)
-    wide_search_top_k = kwargs.get("wide_search_top_k", 100)
-    triplet_distance_penalty = kwargs.get("triplet_distance_penalty", 3.5)
+    node_name_filter_operator = kwargs.get("node_name_filter_operator", "OR")
+    wide_search_top_k = kwargs.get("wide_search_top_k")
+    triplet_distance_penalty = kwargs.get("triplet_distance_penalty")
+    feedback_influence = kwargs.get(
+        "feedback_influence", get_base_config().default_feedback_influence
+    )
     session_id = kwargs.get("session_id")
+    neighborhood_depth = kwargs.get("neighborhood_depth")
+    neighborhood_seed_top_k = kwargs.get("neighborhood_seed_top_k")
+    include_references = kwargs.get("include_references", False)
+    dataset = kwargs.get("dataset")
+
+    # The search's top_k feeds each hybrid lane that is not sized in
+    # retriever_specific_config; None leaves the retriever's own default.
+    hybrid_kwargs = {
+        "chunks_top_k": retriever_specific_config.get("chunks_top_k", top_k),
+        "entities_top_k": retriever_specific_config.get("entities_top_k", top_k),
+        "max_edges_per_entity": retriever_specific_config.get("max_edges_per_entity", 10),
+        "node_name": node_name,
+        "node_name_filter_operator": node_name_filter_operator,
+        "system_prompt_path": system_prompt_path,
+        "system_prompt": system_prompt,
+        "session_id": session_id,
+        "response_model": retriever_specific_config.get("response_model", str),
+        "include_global_context_index": retriever_specific_config.get(
+            "include_global_context_index", False
+        ),
+        "global_context_index_top_k": retriever_specific_config.get(
+            "global_context_index_top_k", 3
+        ),
+        "text_summaries_top_k": retriever_specific_config.get("text_summaries_top_k"),
+        "use_importance_weight": retriever_specific_config.get("use_importance_weight", True),
+        "use_truth_weight": retriever_specific_config.get("use_truth_weight", False),
+        "facts_top_k": retriever_specific_config.get("facts_top_k", top_k),
+        "include_references": include_references,
+        "include_external_metadata": retriever_specific_config.get(
+            "include_external_metadata", False
+        ),
+        "external_metadata_keys": retriever_specific_config.get("external_metadata_keys"),
+    }
 
     # Registry mapping search types to their corresponding retriever classes and input parameters
-    search_core_registry: dict[SearchType, Tuple[BaseRetriever, dict]] = {
+    search_core_registry: dict[SearchType, tuple[BaseRetriever, dict]] = {
+        SearchType.CODE: (
+            CodeRetriever,
+            {"config": retriever_specific_config},
+        ),
         SearchType.SUMMARIES: (SummariesRetriever, {"top_k": top_k, "session_id": session_id}),
+        SearchType.SKILLS: (
+            SkillsRetriever,
+            {
+                "top_k": top_k,
+                # SKILLS is single-dataset by invariant; SkillsRetriever raises
+                # QueryValidationError when no dataset reaches the factory.
+                "dataset_id": dataset.id if dataset is not None else None,
+                "session_id": session_id,
+            },
+        ),
         SearchType.CHUNKS: (
             ChunksRetriever,
-            {"top_k": top_k},
+            {
+                "top_k": top_k,
+                "node_type": node_type,
+                "node_name": node_name,
+                "node_name_filter_operator": node_name_filter_operator,
+            },
+        ),
+        # No top_k: BROAD reads the whole dataset (SDK-324).
+        SearchType.BROAD: (
+            BroadRetriever,
+            {
+                "system_prompt_path": "broad_answer.txt",
+                "system_prompt": system_prompt,
+                "session_id": session_id,
+                "response_model": retriever_specific_config.get("response_model", str),
+                "context_tokens": retriever_specific_config.get(
+                    "context_tokens", BROAD_CONTEXT_TOKENS
+                ),
+                # Unset, the retriever sizes it from the model's input limit.
+                "reading_tokens": retriever_specific_config.get("reading_tokens"),
+                "batch_mb": retriever_specific_config.get("batch_mb", BROAD_BATCH_MB),
+                "store_mb": retriever_specific_config.get("store_mb", BROAD_STORE_MB),
+            },
         ),
         SearchType.RAG_COMPLETION: (
             CompletionRetriever,
@@ -77,16 +196,30 @@ async def get_search_type_retriever_instance(
                 "system_prompt": system_prompt,
                 "session_id": session_id,
                 "response_model": retriever_specific_config.get("response_model", str),
+                "include_references": include_references,
+                "node_type": node_type,
+                "node_name": node_name,
+                "node_name_filter_operator": node_name_filter_operator,
+                "wide_search_top_k": wide_search_top_k,
             },
         ),
-        SearchType.TRIPLET_COMPLETION: (
-            TripletRetriever,
+        SearchType.HYBRID_COMPLETION: (
+            HybridRetriever,
+            hybrid_kwargs,
+        ),
+        SearchType.HYBRID_COMPLETION_DECOMPOSITION: (
+            HybridDecompositionRetriever,
             {
-                "system_prompt_path": system_prompt_path,
-                "top_k": top_k,
-                "system_prompt": system_prompt,
-                "session_id": session_id,
-                "response_model": retriever_specific_config.get("response_model", str),
+                **hybrid_kwargs,
+                "max_subqueries": retriever_specific_config.get(
+                    "max_subqueries", DEFAULT_MAX_SUBQUERIES
+                ),
+                "decomposition_system_prompt": retriever_specific_config.get(
+                    "decomposition_system_prompt"
+                ),
+                "decomposition_system_prompt_path": retriever_specific_config.get(
+                    "decomposition_system_prompt_path", DEFAULT_DECOMPOSITION_PROMPT_PATH
+                ),
             },
         ),
         SearchType.GRAPH_COMPLETION: (
@@ -96,12 +229,44 @@ async def get_search_type_retriever_instance(
                 "top_k": top_k,
                 "node_type": node_type,
                 "node_name": node_name,
-                "save_interaction": save_interaction,
+                "node_name_filter_operator": node_name_filter_operator,
                 "system_prompt": system_prompt,
                 "wide_search_top_k": wide_search_top_k,
                 "triplet_distance_penalty": triplet_distance_penalty,
+                "feedback_influence": feedback_influence,
                 "session_id": session_id,
                 "response_model": retriever_specific_config.get("response_model", str),
+                "neighborhood_depth": neighborhood_depth,
+                "neighborhood_seed_top_k": neighborhood_seed_top_k,
+                "include_global_context_index": retriever_specific_config.get(
+                    "include_global_context_index", False
+                ),
+                "global_context_index_top_k": retriever_specific_config.get(
+                    "global_context_index_top_k", 3
+                ),
+                "include_references": include_references,
+            },
+        ),
+        SearchType.GRAPH_COMPLETION_DECOMPOSITION: (
+            GraphCompletionDecompositionRetriever,
+            {
+                "system_prompt_path": system_prompt_path,
+                "top_k": top_k,
+                "node_type": node_type,
+                "node_name": node_name,
+                "node_name_filter_operator": node_name_filter_operator,
+                "system_prompt": system_prompt,
+                "wide_search_top_k": wide_search_top_k,
+                "triplet_distance_penalty": triplet_distance_penalty,
+                "feedback_influence": feedback_influence,
+                "session_id": session_id,
+                "response_model": retriever_specific_config.get("response_model", str),
+                "neighborhood_depth": neighborhood_depth,
+                "neighborhood_seed_top_k": neighborhood_seed_top_k,
+                "decomposition_mode": retriever_specific_config.get(
+                    "decomposition_mode", "answer_per_subquery"
+                ),
+                "include_references": include_references,
             },
         ),
         SearchType.GRAPH_COMPLETION_COT: (
@@ -111,10 +276,11 @@ async def get_search_type_retriever_instance(
                 "top_k": top_k,
                 "node_type": node_type,
                 "node_name": node_name,
-                "save_interaction": save_interaction,
+                "node_name_filter_operator": node_name_filter_operator,
                 "system_prompt": system_prompt,
                 "wide_search_top_k": wide_search_top_k,
                 "triplet_distance_penalty": triplet_distance_penalty,
+                "feedback_influence": feedback_influence,
                 "max_iter": retriever_specific_config.get("max_iter", 4),
                 "validation_system_prompt_path": retriever_specific_config.get(
                     "validation_system_prompt_path", "cot_validation_system_prompt.txt"
@@ -130,6 +296,9 @@ async def get_search_type_retriever_instance(
                 ),
                 "session_id": session_id,
                 "response_model": retriever_specific_config.get("response_model", str),
+                "neighborhood_depth": neighborhood_depth,
+                "neighborhood_seed_top_k": neighborhood_seed_top_k,
+                "include_references": include_references,
             },
         ),
         SearchType.GRAPH_COMPLETION_CONTEXT_EXTENSION: (
@@ -139,15 +308,19 @@ async def get_search_type_retriever_instance(
                 "top_k": top_k,
                 "node_type": node_type,
                 "node_name": node_name,
-                "save_interaction": save_interaction,
+                "node_name_filter_operator": node_name_filter_operator,
                 "system_prompt": system_prompt,
                 "wide_search_top_k": wide_search_top_k,
                 "triplet_distance_penalty": triplet_distance_penalty,
+                "feedback_influence": feedback_influence,
                 "context_extension_rounds": retriever_specific_config.get(
                     "context_extension_rounds", 4
                 ),
                 "session_id": session_id,
                 "response_model": retriever_specific_config.get("response_model", str),
+                "neighborhood_depth": neighborhood_depth,
+                "neighborhood_seed_top_k": neighborhood_seed_top_k,
+                "include_references": include_references,
             },
         ),
         SearchType.GRAPH_SUMMARY_COMPLETION: (
@@ -157,14 +330,16 @@ async def get_search_type_retriever_instance(
                 "top_k": top_k,
                 "node_type": node_type,
                 "node_name": node_name,
-                "save_interaction": save_interaction,
+                "node_name_filter_operator": node_name_filter_operator,
                 "system_prompt": system_prompt,
                 "wide_search_top_k": wide_search_top_k,
                 "triplet_distance_penalty": triplet_distance_penalty,
+                "feedback_influence": feedback_influence,
                 "session_id": session_id,
                 "summarize_prompt_path": retriever_specific_config.get(
                     "summarize_prompt_path", "summarize_search_results.txt"
                 ),
+                "include_references": include_references,
             },
         ),
         SearchType.CYPHER: (
@@ -190,42 +365,103 @@ async def get_search_type_retriever_instance(
             },
         ),
         SearchType.TEMPORAL: (
-            TemporalRetriever,
+            TemporalHybridRetriever,
             {
+                # Hybrid runs with a larger candidate set (4x top_k unless configured) so
+                # the temporal filter has something left after it drops off-window chunks.
+                "candidate_top_k": retriever_specific_config.get("candidate_top_k"),
                 "top_k": top_k,
-                "wide_search_top_k": wide_search_top_k,
-                "triplet_distance_penalty": triplet_distance_penalty,
+                "max_edges_per_entity": retriever_specific_config.get("max_edges_per_entity", 10),
+                "node_name": node_name,
+                "node_name_filter_operator": node_name_filter_operator,
+                "system_prompt_path": system_prompt_path,
+                "system_prompt": system_prompt,
                 "session_id": session_id,
                 "response_model": retriever_specific_config.get("response_model", str),
-                "user_prompt_path": retriever_specific_config.get(
-                    "user_prompt_path", "graph_context_for_question.txt"
+                "use_importance_weight": retriever_specific_config.get(
+                    "use_importance_weight", True
                 ),
-                "system_prompt_path": retriever_specific_config.get(
-                    "system_prompt_path", "answer_simple_question.txt"
+                "use_truth_weight": retriever_specific_config.get("use_truth_weight", False),
+                "include_references": include_references,
+                "include_external_metadata": retriever_specific_config.get(
+                    "include_external_metadata", False
                 ),
-                "time_extraction_prompt_path": retriever_specific_config.get(
-                    "time_extraction_prompt_path", "extract_query_time.txt"
-                ),
-                "node_type": node_type,
-                "node_name": node_name,
+                # Same option HYBRID_COMPLETION forwards: without it the inherited
+                # projection sees an empty key list and strips the metadata the
+                # caller asked for as soon as the question names a date.
+                "external_metadata_keys": retriever_specific_config.get("external_metadata_keys"),
             },
         ),
-        SearchType.CHUNKS_LEXICAL: (JaccardChunksRetriever, {"top_k": top_k}),
+        SearchType.CHUNKS_LEXICAL: (BM25ChunksRetriever, {"top_k": top_k}),
+        SearchType.GRAPH_REPORT: (GraphReportRetriever, {"top_n": top_k}),
         SearchType.CODING_RULES: (
             CodingRulesRetriever,
             {"rules_nodeset_name": node_name},
         ),
     }
 
-    # If the query type is FEELING_LUCKY, select the search type intelligently
-    if query_type is SearchType.FEELING_LUCKY:
-        query_type = await select_search_type(query_text)
+    # Build AgenticRetriever only when explicitly requested. Other graph-completion
+    # variants keep their existing retrievers even when retriever-specific config
+    # contains skill/tool-looking keys.
+    has_skills = bool(retriever_specific_config.get("skills"))
+    has_tools = retriever_specific_config.get("tools") is not None
+    if query_type is not SearchType.AGENTIC_COMPLETION and (has_skills or has_tools):
+        raise UnsupportedSearchTypeError(
+            "skills/tools are supported only with SearchType.AGENTIC_COMPLETION"
+        )
 
-    if (
-        query_type in [SearchType.CYPHER, SearchType.NATURAL_LANGUAGE]
-        and os.getenv("ALLOW_CYPHER_QUERY", "true").lower() == "false"
-    ):
-        raise UnsupportedSearchTypeError("Cypher query search types are disabled.")
+    if query_type is SearchType.AGENTIC_COMPLETION:
+        dataset_id = dataset.id if dataset is not None else None
+        user = kwargs.get("user")
+        try:
+            user = user or session_user.get()
+        except LookupError:
+            pass
+
+        return AgenticRetriever(
+            skills=retriever_specific_config.get("skills"),
+            tools=retriever_specific_config.get("tools"),
+            user=user,
+            dataset=dataset,
+            dataset_id=dataset_id,
+            max_iter=retriever_specific_config.get("max_iter", 6),
+            agentic_system_prompt_path=retriever_specific_config.get(
+                "agentic_system_prompt_path", "agentic_system.txt"
+            ),
+            agentic_user_prompt_path=retriever_specific_config.get(
+                "agentic_user_prompt_path", "agentic_user.txt"
+            ),
+            system_prompt_path=system_prompt_path,
+            system_prompt=system_prompt,
+            top_k=top_k,
+            node_type=node_type,
+            node_name=node_name,
+            node_name_filter_operator=node_name_filter_operator,
+            wide_search_top_k=wide_search_top_k,
+            triplet_distance_penalty=triplet_distance_penalty,
+            feedback_influence=feedback_influence,
+            session_id=session_id,
+            response_model=retriever_specific_config.get("response_model", str),
+            neighborhood_depth=neighborhood_depth,
+            neighborhood_seed_top_k=neighborhood_seed_top_k,
+            include_references=include_references,
+        )
+
+    # If the query type is FEELING_LUCKY, select the search type intelligently,
+    # among the types that honour the node_name filter when one is set.
+    if query_type is SearchType.FEELING_LUCKY:
+        query_type = await select_search_type(
+            query_text, allowed_search_types=lucky_search_types(node_type, node_name)
+        )
+
+    if query_type in CYPHER_SEARCH_TYPES and not cypher_queries_allowed():
+        logger.warning(CYPHER_DISABLED_LOG_MESSAGE.format(search_type=query_type.value))
+        raise SearchTypeDisabledError(
+            query_type.value,
+            message=CYPHER_DISABLED_MESSAGE.format(search_type=query_type.value),
+            remediation=CYPHER_DISABLED_REMEDIATION,
+            log=False,
+        )
 
     from cognee.modules.retrieval.registered_community_retrievers import (
         registered_community_retrievers,
@@ -243,6 +479,10 @@ async def get_search_type_retriever_instance(
         # Check if retriever info is found for the given query type
         if not retriever_info:
             raise UnsupportedSearchTypeError(str(query_type))
+
+        # A filter the retriever would drop or mis-apply is an error, not a silent
+        # unscoped (or empty) result.
+        reject_unsupported_node_name(query_type, node_type, node_name)
 
         # If it exists unpack the retriever class and its initialization arguments
         retriever_cls, retriever_args = retriever_info

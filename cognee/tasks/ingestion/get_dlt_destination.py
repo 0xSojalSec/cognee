@@ -1,14 +1,17 @@
 import os
 from functools import lru_cache
 
-import dlt
-from typing import Union
+try:
+    import dlt
+except ImportError:
+    dlt = None
+from typing import Any
 
 from cognee.infrastructure.databases.relational import get_relational_config
 
 
 @lru_cache
-def get_dlt_destination() -> Union[type[dlt.destinations.sqlalchemy], None]:
+def get_dlt_destination(dlt_db_name: str) -> Any | None:
     """
     Handle the propagation of the cognee database configuration to the dlt library.
 
@@ -23,6 +26,10 @@ def get_dlt_destination() -> Union[type[dlt.destinations.sqlalchemy], None]:
         - Union[type[dlt.destinations.sqlalchemy], None]: An instance of sqlalchemy
           destination used by the dlt library, or None if the database provider is
           unsupported.
+
+    The destination is named after the staging database, so a pipeline's local state
+    (``state.json``) records which staging database it loads into: ``drop_dlt_dataset``
+    finds a dataset's pipeline directories by it.
     """
     relational_config = get_relational_config()
 
@@ -31,9 +38,10 @@ def get_dlt_destination() -> Union[type[dlt.destinations.sqlalchemy], None]:
         # The database is found  by combining the path location and the database name
         destination = dlt.destinations.sqlalchemy(
             credentials={
-                "database": os.path.join(relational_config.db_path, relational_config.db_name),
+                "database": os.path.join(relational_config.db_path, dlt_db_name),
                 "drivername": relational_config.db_provider,
             },
+            destination_name=dlt_db_name,
         )
     elif relational_config.db_provider == "postgres":
         # The dlt library doesn't accept postgres as the drivername, it only accepts postgresql
@@ -43,9 +51,10 @@ def get_dlt_destination() -> Union[type[dlt.destinations.sqlalchemy], None]:
                 "port": relational_config.db_port,
                 "username": relational_config.db_username,
                 "password": relational_config.db_password,
-                "database": relational_config.db_name,
+                "database": dlt_db_name,
                 "drivername": "postgresql",
             },
+            destination_name=dlt_db_name,
         )
     else:
         destination = None

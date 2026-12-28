@@ -1,22 +1,23 @@
 import os
+import pathlib
 import sys
 import uuid
-import pytest
-import pathlib
 from unittest.mock import patch
+
+import pytest
 
 from cognee.modules.chunking.TextChunker import TextChunker
 from cognee.modules.data.processing.document_types.TextDocument import TextDocument
-from cognee.tests.integration.documents.AudioDocument_test import mock_get_embedding_engine
 from cognee.tests.integration.documents.async_gen_zip import async_gen_zip
+from cognee.tests.integration.documents.AudioDocument_test import mock_get_embedding_engine
 
 chunk_by_sentence_module = sys.modules.get("cognee.tasks.chunks.chunk_by_sentence")
 
 
 GROUND_TRUTH = {
     "code.txt": [
-        {"word_count": 252, "len_text": 1376, "cut_type": "paragraph_end"},
-        {"word_count": 56, "len_text": 481, "cut_type": "paragraph_end"},
+        {"word_count": 256, "len_text": 1341, "cut_type": "sentence_end"},
+        {"word_count": 59, "len_text": 516, "cut_type": "paragraph_end"},
     ],
     "Natural_language_processing.txt": [
         {"word_count": 128, "len_text": 984, "cut_type": "paragraph_end"},

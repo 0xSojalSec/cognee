@@ -1,17 +1,75 @@
+import base64
 import os
 import pathlib
+from uuid import UUID
+
 import cognee
+from cognee import update
+from cognee.infrastructure.files.encryption.envelope import MAGIC
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
+from cognee.infrastructure.files.utils.get_data_file_path import get_data_file_path
+from cognee.infrastructure.files.utils.open_data_file import open_data_file
+from cognee.modules.data.methods import get_dataset_data, get_datasets_by_name
+from cognee.modules.pipelines.models import PipelineRunStatus
 from cognee.modules.search.operations import get_history
+from cognee.modules.search.types import SearchType
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
-from cognee.modules.search.types import SearchType
-from cognee import update
+from cognee.tests.utils.get_latest_pipeline_run import get_latest_pipeline_run
 
 logger = get_logger()
 
 
+async def assert_documents_sealed_and_readable(dataset_name: str, expected_texts: dict[UUID, str]):
+    """Every object under the data root is an envelope on disk, every data item of
+    the dataset reads back as plaintext through the storage layer, and the items
+    in ``expected_texts`` (by data id) read back as exactly that text — the
+    document that was processed, not what encryption made of it.
+    """
+    data_root = get_storage_config()["data_root_directory"]
+    stored_files = [
+        os.path.join(directory, name)
+        for directory, _, names in os.walk(data_root)
+        for name in names
+    ]
+    assert stored_files, "No stored objects under the data root."
+    for path in stored_files:
+        with open(path, "rb") as stored:
+            assert stored.read(len(MAGIC)) == MAGIC, f"{path} is stored in plaintext."
+
+    user = await get_default_user()
+    dataset = (await get_datasets_by_name([dataset_name], user.id))[0]
+    data_items = await get_dataset_data(dataset.id)
+    assert data_items, "The dataset has no data items to check."
+    read_back = {}
+    for item in data_items:
+        with open(get_data_file_path(item.raw_data_location), "rb") as stored:
+            assert stored.read(len(MAGIC)) == MAGIC, f"{item.name} is stored in plaintext."
+        async with open_data_file(item.raw_data_location, mode="rb") as plaintext:
+            content = plaintext.read()
+        assert not content.startswith(MAGIC), f"{item.name} read back as ciphertext."
+        read_back[item.id] = content.decode("utf-8")
+
+    for data_id, expected in expected_texts.items():
+        assert data_id in read_back, f"Data item {data_id} is missing from the dataset."
+        assert read_back[data_id] == expected, (
+            f"Data item {data_id} read back differs from the document that was processed."
+        )
+
+
 async def main():
+    # Disable session-turn gating (auto_feedback). This script issues several searches against the
+    # same session; with gating on, the turn analysis can rewrite a follow-up search's query
+    # before retrieval. That layer has dedicated coverage
+    # (e.g. test_session_context_turn_flow.py); here we assert direct retrieval results.
+    os.environ["AUTO_FEEDBACK"] = "False"
+
+    # Run the whole pipeline with file encryption on: every object under the data
+    # root must be sealed on disk, and add/cognify/search/update must read the
+    # same documents back through the layer as they would in plaintext.
+    os.environ["FILE_ENCRYPTION_ENABLED"] = "true"
+    os.environ["FILE_ENCRYPTION_KEY"] = base64.b64encode(os.urandom(32)).decode()
+
     data_directory_path = str(
         pathlib.Path(
             os.path.join(pathlib.Path(__file__).parent, ".data_storage/test_library")
@@ -45,9 +103,23 @@ async def main():
 
     cognify_run_info = await cognee.cognify([dataset_name])
 
-    from cognee.infrastructure.databases.vector import get_vector_engine
+    cognify_run = await get_latest_pipeline_run(
+        pipeline_name="cognify_pipeline", status=PipelineRunStatus.DATASET_PROCESSING_COMPLETED
+    )
+    assert cognify_run.embedding_tokens > 0, "Cognify recorded no embedding tokens."
 
-    vector_engine = get_vector_engine()
+    # The processed documents are sealed on disk and the text item (the dataset
+    # holds the PDF and the text at this point) reads back as exactly what was added.
+    user = await get_default_user()
+    dataset = (await get_datasets_by_name([dataset_name], user.id))[0]
+    text_item = next(
+        item for item in await get_dataset_data(dataset.id) if item.name.startswith("text_")
+    )
+    await assert_documents_sealed_and_readable(dataset_name, {text_item.id: text})
+
+    from cognee.infrastructure.databases.vector import get_vector_engine_async
+
+    vector_engine = await get_vector_engine_async()
     random_node = (await vector_engine.search("Entity_name", "AI", include_payload=True))[0]
     random_node_name = random_node.payload["text"]
 
@@ -78,9 +150,38 @@ async def main():
 
     assert len(history) == 6, "Search history is not correct."
 
+    memory_text = (
+        "Grace Hopper designed one of the first compilers and popularized the term "
+        "debugging in computing."
+    )
+    remember_result = await cognee.remember(
+        memory_text,
+        dataset_name=dataset_name,
+        self_improvement=False,
+    )
+    assert remember_result.status == "completed", "Remember did not complete successfully."
+    assert remember_result.dataset_name == dataset_name, "Remember used the wrong dataset."
+
+    recall_results = await cognee.recall(
+        query_text="Grace Hopper compiler debugging",
+        query_type=SearchType.CHUNKS,
+        datasets=[dataset_name],
+        top_k=5,
+        auto_route=False,
+    )
+    assert len(recall_results) != 0, "Recall results list is empty."
+    recall_text = "\n".join(result.text for result in recall_results).lower()
+    assert "grace hopper" in recall_text, "Recall did not return remembered content."
+    assert "compiler" in recall_text, "Recall result is missing the remembered compiler detail."
+
+    # A CHUNKS recall only embeds the query: its tokens are embedding tokens, not LLM ones.
+    recall_run = await get_latest_pipeline_run(operation_name="recall")
+    assert recall_run.embedding_tokens > 0, "Recall recorded no embedding tokens."
+    assert recall_run.tokens_in == 0, "Recall's embedding tokens were counted as LLM tokens."
+
     # Test updating of documents
     # Get Pipeline Run object
-    pipeline_run_obj = list(cognify_run_info.values())[0]
+    pipeline_run_obj = next(iter(cognify_run_info.values()))
     for data_item in pipeline_run_obj.data_ingestion_info:
         # Update all documents in dataset to only contain Mark and Cindy information
         await update(
@@ -89,25 +190,33 @@ async def main():
             data="Mark met with Cindy at a cafe.",
         )
 
+    # The rewritten documents are sealed too and read back as the new content.
+    await assert_documents_sealed_and_readable(
+        dataset_name,
+        {
+            UUID(str(data_item["data_id"])): "Mark met with Cindy at a cafe."
+            for data_item in pipeline_run_obj.data_ingestion_info
+        },
+    )
+
     search_results = await cognee.search(
         query_type=SearchType.GRAPH_COMPLETION,
         query_text="What information do you contain?",
         dataset_ids=[pipeline_run_obj.dataset_id],
     )
-    assert "Mark" in search_results[0]["search_result"][0], (
-        "Failed to update document, no mention of Mark in search results"
-    )
-    assert "Cindy" in search_results[0]["search_result"][0], (
+    result_text = search_results[0]["search_result"][0].lower()
+    assert "mark" in result_text, "Failed to update document, no mention of Mark in search results"
+    assert "cindy" in result_text, (
         "Failed to update document, no mention of Cindy in search results"
     )
-    assert "Artificial intelligence" not in search_results[0]["search_result"][0], (
+    assert "artificial intelligence" not in result_text, (
         "Failed to update document, Artificial intelligence still mentioned in search results"
     )
 
     # Test visualization
     from cognee import visualize_graph
 
-    await visualize_graph()
+    await visualize_graph(dataset="artificial_intelligence")
 
     # Assert local data files are cleaned properly
     await cognee.prune.prune_data()
@@ -135,11 +244,11 @@ async def main():
     from cognee.infrastructure.databases.graph import get_graph_config
 
     graph_config = get_graph_config()
-    # For Kuzu v0.11.0+, check if database file doesn't exist (single-file format with .kuzu extension)
+    # For Ladybug/Kuzu, check if database file doesn't exist.
     # For older versions or other providers, check if directory is empty
-    if graph_config.graph_database_provider.lower() == "kuzu":
+    if graph_config.graph_database_provider.lower() in ("ladybug", "kuzu"):
         assert not os.path.exists(graph_config.graph_file_path), (
-            "Kuzu graph database file still exists"
+            "Ladybug graph database file still exists"
         )
     else:
         assert not os.path.exists(graph_config.graph_file_path) or not os.listdir(

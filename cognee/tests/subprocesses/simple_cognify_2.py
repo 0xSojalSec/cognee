@@ -1,17 +1,22 @@
 import asyncio
+
+from common import configure_cognee_for_subprocess
+
 import cognee
-from cognee.shared.logging_utils import setup_logging, INFO
-from cognee.api.v1.search import SearchType
+from cognee.shared.logging_utils import INFO, setup_logging
+from cognee.tests.utils.ci_search_type import completion_or_chunks
 
 
 async def main():
+    configure_cognee_for_subprocess(cognee)
+
     await cognee.cognify(datasets=["second_cognify_dataset"])
 
     query_text = (
         "Tell me what is in the context. Additionally write out 'SECOND_COGNIFY' before your answer"
     )
     search_results = await cognee.search(
-        query_type=SearchType.GRAPH_COMPLETION,
+        query_type=completion_or_chunks(),
         query_text=query_text,
         datasets=["second_cognify_dataset"],
     )
@@ -22,7 +27,7 @@ async def main():
 
 
 if __name__ == "__main__":
-    logger = setup_logging(log_level=INFO)
+    setup_logging(log_level=INFO)
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:

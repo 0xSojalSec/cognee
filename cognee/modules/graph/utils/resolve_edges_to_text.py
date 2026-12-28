@@ -1,13 +1,21 @@
 import string
-from typing import List
 from collections import Counter
 
 from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge
+from cognee.modules.graph.utils.fact_conflicts import (
+    fact_status,
+    is_rejected_fact,
+    status_label,
+    user_selected_facts,
+)
 from cognee.modules.retrieval.utils.stop_words import DEFAULT_STOP_WORDS
+from cognee.shared.logging_utils import get_logger
+
+logger = get_logger()
 
 
 def _get_top_n_frequent_words(
-    text: str, stop_words: set = None, top_n: int = 3, separator: str = ", "
+    text: str, stop_words: set | None = None, top_n: int = 3, separator: str = ", "
 ) -> str:
     """Concatenates the top N frequent words in text."""
     if stop_words is None:
@@ -27,8 +35,14 @@ def _create_title_from_text(text: str, first_n_words: int = 7, top_n_words: int 
     return f"{' '.join(first_words)}... [{top_words}]"
 
 
-def _extract_nodes_from_edges(retrieved_edges: List[Edge]) -> dict:
+def _extract_nodes_from_edges(retrieved_edges: list[Edge]) -> dict:
     """Creates a dictionary of nodes with their names and content."""
+
+    logger.debug(
+        "Extracting nodes from retrieved edges",
+        extra={"edge_count": len(retrieved_edges)},
+    )
+
     nodes = {}
 
     for edge in retrieved_edges:
@@ -49,8 +63,27 @@ def _extract_nodes_from_edges(retrieved_edges: List[Edge]) -> dict:
     return nodes
 
 
-async def resolve_edges_to_text(retrieved_edges: List[Edge]) -> str:
+def _superseded_last(edge: Edge) -> bool:
+    """A superseded fact still belongs in the context, but after the one that replaced it.
+
+    sorted() is stable, so every other edge keeps the retriever's ranking.
+    """
+    return fact_status(edge.attributes) == "superseded"
+
+
+async def resolve_edges_to_text(retrieved_edges: list[Edge]) -> str:
     """Converts retrieved graph edges into a human-readable string format."""
+    if not retrieved_edges:
+        return ""
+
+    # A rejected claim is dropped and its decision's accepted fact restated below, unless
+    # the selected edge is in the context, where its label states the user's choice.
+    rejected = [edge for edge in retrieved_edges if is_rejected_fact(edge.attributes)]
+    retrieved_edges = [edge for edge in retrieved_edges if not is_rejected_fact(edge.attributes)]
+    stated = {text for edge in retrieved_edges for text in user_selected_facts(edge.attributes)}
+    accepted = sorted(
+        {text for edge in rejected for text in user_selected_facts(edge.attributes)} - stated
+    )
     nodes = _extract_nodes_from_edges(retrieved_edges)
 
     node_section = "\n".join(
@@ -59,12 +92,46 @@ async def resolve_edges_to_text(retrieved_edges: List[Edge]) -> str:
     )
 
     connections = []
-    for edge in retrieved_edges:
+
+    logger.debug(
+        "Resolving edges to text",
+        extra={"edge_count": len(retrieved_edges)},
+    )
+
+    for edge in sorted(retrieved_edges, key=_superseded_last):
         source_name = nodes[edge.node1.id]["name"]
         target_name = nodes[edge.node2.id]["name"]
-        edge_label = edge.attributes.get("edge_text") or edge.attributes.get("relationship_type")
-        connections.append(f"{source_name} --[{edge_label}]--> {target_name}")
+        edge_label = (
+            edge.attributes.get("relationship_type")
+            or edge.attributes.get("relationship_name")
+            or edge.attributes.get("edge_text")
+        )
+
+        line = f"{source_name} --[{edge_label}]--> {target_name}"
+
+        description = edge.attributes.get("edge_text")
+        if description and description != edge_label:
+            line += f"  ({description})"
+
+        status = status_label(edge.attributes)
+        if status:
+            line += f" {status}"
+
+        connections.append(line)
 
     connection_section = "\n".join(connections)
 
-    return f"Nodes:\n{node_section}\n\nConnections:\n{connection_section}"
+    logger.info(
+        "Completed resolving edges to text",
+        extra={
+            "node_count": len(nodes),
+            "connection_count": len(connections),
+        },
+    )
+
+    rendered = (
+        f"Nodes:\n{node_section}\n\nConnections:\n{connection_section}" if retrieved_edges else ""
+    )
+    if accepted:
+        rendered += "\n\n## Accepted facts (user resolved)\n" + "\n".join(accepted)
+    return rendered.strip()

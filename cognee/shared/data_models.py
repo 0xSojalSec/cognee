@@ -1,9 +1,30 @@
-"""Data models for the cognitive architecture."""
+"""Structured-output shapes for cognify's extraction, summary and classification steps.
+
+``KnowledgeGraph`` (with ``Node`` and ``Edge``) is the default ``graph_model``: with no
+``graph_model`` argument, ``cognify()`` and ``remember()`` have it filled for every chunk:
+by the LLM, or, when no LLM key is configured, by the GLiNER demo extractor. Cognee then turns
+it into stored graph nodes, so callers get entities, entity types, timestamps and
+relationships without defining a schema. A custom ``graph_model`` is the alternative when a
+domain needs its own node types (see ``KnowledgeGraph``).
+
+The models here are plain Pydantic ``BaseModel`` classes, not ``DataPoint`` subclasses: they
+describe the answer a structured-output call must return and are never stored as they are.
+Graph construction (``expand_with_nodes_and_edges``) turns a filled ``KnowledgeGraph`` into
+``Entity``, ``EntityType`` and ``Timestamp`` data points, which ``add_data_points`` writes
+to the graph and vector stores. A ``graph_model`` that subclasses ``DataPoint`` skips that
+conversion: the LLM fills the stored node classes directly.
+
+``SummarizedContent`` and ``DefaultContentPrediction`` are the default summarization and
+classification response models in the cognify config. ``SummarizedCode`` is the response
+model for LLM code summaries. The chunking enums configure the engines in
+``cognee.infrastructure.data.chunking``.
+"""
 
 from enum import Enum, auto
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
 from cognee.infrastructure.llm.config import (
     get_llm_config,
 )
@@ -17,7 +38,10 @@ if get_llm_config().llm_provider.lower() == "gemini":
     """
 
     class Node(BaseModel):
-        """Node in a knowledge graph."""
+        """One extracted entity. The Gemini variant, which also requires ``label``.
+
+        Stored the same way as the default ``Node``; see that class.
+        """
 
         id: str
         name: str
@@ -26,41 +50,94 @@ if get_llm_config().llm_provider.lower() == "gemini":
         label: str
 
     class Edge(BaseModel):
-        """Edge in a knowledge graph."""
+        """One extracted relationship. Same shape and storage as the default ``Edge``."""
 
         source_node_id: str
         target_node_id: str
         relationship_name: str
+        description: str | None = Field(
+            None,
+            description="Concrete one-sentence fact expressed by this edge, using endpoint names.",
+        )
 
     class KnowledgeGraph(BaseModel):
-        """Knowledge graph."""
+        """Default extraction shape when ``LLM_PROVIDER`` is ``gemini``.
+
+        Chosen once, at import, from the LLM config, to work around a Gemini
+        structured-output restriction. It requires ``summary``, ``description``
+        and ``Node.label`` on top of the default shape. Graph construction reads
+        only ``nodes`` and ``edges``, as it does for the default ``KnowledgeGraph``.
+        """
 
         summary: str
         description: str
-        nodes: List[Node] = Field(..., default_factory=list)
-        edges: List[Edge] = Field(..., default_factory=list)
+        nodes: list[Node] = Field(..., default_factory=list)
+        edges: list[Edge] = Field(..., default_factory=list)
 else:
 
     class Node(BaseModel):
-        """Node in a knowledge graph."""
+        """One extracted entity, stored as an ``Entity`` linked to its chunk.
+
+        ``id`` is local to one chunk's graph: edges use it to name their endpoints,
+        and it is not the stored id. The stored ``Entity`` id comes from ``name``,
+        so the same name mentioned in different chunks or documents becomes one
+        node. Two nodes with the same name in one chunk graph stay separate.
+        A missing or empty ``name`` falls back to ``id``. If two nodes in one
+        chunk graph share an ``id``, only the first is kept.
+
+        ``type`` becomes an ``EntityType`` node the entity points to with ``is_a``.
+        A blank type creates no ``EntityType``. The type ``Timestamp`` with a
+        normalized time as ``name`` (``YYYY``, ``YYYY-MM``, ``YYYY-MM-DD``, ...)
+        becomes a ``Timestamp`` node instead, which ``SearchType.TEMPORAL`` uses to
+        find facts by date. ``description`` is stored on the entity and in the text of
+        the chunk's ``contains`` edge to it.
+        """
 
         id: str
-        name: str
+        name: str = ""
         type: str
         description: str
 
+        def __init__(self, **data: Any) -> None:
+            if not data.get("name"):
+                data["name"] = data.get("id", "")
+            super().__init__(**data)
+
     class Edge(BaseModel):
-        """Edge in a knowledge graph."""
+        """One extracted relationship between two ``Node`` entries of the same chunk graph.
+
+        ``source_node_id`` and ``target_node_id`` name nodes by their chunk-local
+        ``Node.id``. An edge whose endpoint is not among the chunk's nodes is
+        skipped. ``relationship_name`` is normalized into the stored edge name.
+        ``description`` becomes the stored edge's text and, with the default
+        ``SUMMARY_METHOD=from_extraction``, a line of the chunk's summary. An edge
+        drawn from a timestamp is reversed so the timestamp is the target.
+        """
 
         source_node_id: str
         target_node_id: str
         relationship_name: str
+        description: str | None = Field(
+            None,
+            description="Concrete one-sentence fact expressed by this edge, using endpoint names.",
+        )
 
     class KnowledgeGraph(BaseModel):
-        """Knowledge graph."""
+        """Default ``graph_model``: the entities and relationships extracted from one chunk.
 
-        nodes: List[Node] = Field(..., default_factory=list)
-        edges: List[Edge] = Field(..., default_factory=list)
+        A cognify run without a ``graph_model`` fills one per chunk with the LLM,
+        or, by default when no LLM key is configured, with the GLiNER demo
+        extractor. Cognee then turns it into graph data points: ``Entity`` and
+        ``EntityType`` nodes, ``Timestamp`` nodes, ``contains`` edges from the chunk,
+        and the extracted relationships. Relationships already in the graph are not
+        written again. With an ontology resolver, construction also grounds the
+        entities in the ontology. A ``graph_model`` that subclasses ``KnowledgeGraph``
+        takes this path too, but construction reads only the fields defined here.
+        Any other model's objects are stored as returned, attached to the chunk.
+        """
+
+        nodes: list[Node] = Field(..., default_factory=list)
+        edges: list[Edge] = Field(..., default_factory=list)
 
 
 class GraphQLQuery(BaseModel):
@@ -76,6 +153,14 @@ class Answer(BaseModel):
 
 
 class ChunkStrategy(Enum):
+    """How the engines in ``cognee.infrastructure.data.chunking`` split text.
+
+    ``PARAGRAPH`` (the chunk config default), ``SENTENCE`` and ``EXACT`` are handled
+    by ``DefaultChunkEngine``. ``CODE`` and ``LANGCHAIN_CHARACTER`` are handled by
+    ``LangchainChunkEngine``. Cognify's own chunking does not use these engines; it
+    uses the ``chunker`` passed to ``extract_chunks_from_documents``.
+    """
+
     EXACT = "exact"
     PARAGRAPH = "paragraph"
     SENTENCE = "sentence"
@@ -84,6 +169,8 @@ class ChunkStrategy(Enum):
 
 
 class ChunkEngine(Enum):
+    """Which engine ``create_chunking_engine`` builds; ``DEFAULT_ENGINE`` is the default."""
+
     LANGCHAIN_ENGINE = "langchain"
     DEFAULT_ENGINE = "default"
     HAYSTACK_ENGINE = "haystack"
@@ -92,8 +179,8 @@ class ChunkEngine(Enum):
 class MemorySummary(BaseModel):
     """Memory summary."""
 
-    nodes: List[Node] = Field(..., default_factory=list)
-    edges: List[Edge] = Field(..., default_factory=list)
+    nodes: list[Node] = Field(..., default_factory=list)
+    edges: list[Edge] = Field(..., default_factory=list)
 
 
 class TextSubclass(str, Enum):
@@ -206,97 +293,140 @@ class ContentType(BaseModel):
 
 class TextContent(ContentType):
     type: str = "TEXTUAL_DOCUMENTS_USED_FOR_GENERAL_PURPOSES"
-    subclass: List[TextSubclass]
+    subclass: list[TextSubclass]
 
 
 class AudioContent(ContentType):
     type: str = "AUDIO_DOCUMENTS_USED_FOR_GENERAL_PURPOSES"
-    subclass: List[AudioSubclass]
+    subclass: list[AudioSubclass]
 
 
 class ImageContent(ContentType):
     type: str = "IMAGE_DOCUMENTS_USED_FOR_GENERAL_PURPOSES"
-    subclass: List[ImageSubclass]
+    subclass: list[ImageSubclass]
 
 
 class VideoContent(ContentType):
     type: str = "VIDEO_DOCUMENTS_USED_FOR_GENERAL_PURPOSES"
-    subclass: List[VideoSubclass]
+    subclass: list[VideoSubclass]
 
 
 class MultimediaContent(ContentType):
     type: str = "MULTIMEDIA_DOCUMENTS_USED_FOR_GENERAL_PURPOSES"
-    subclass: List[MultimediaSubclass]
+    subclass: list[MultimediaSubclass]
 
 
 class Model3DContent(ContentType):
     type: str = "3D_MODEL_DOCUMENTS_USED_FOR_GENERAL_PURPOSES"
-    subclass: List[Model3DSubclass]
+    subclass: list[Model3DSubclass]
 
 
 class ProceduralContent(ContentType):
     type: str = "PROCEDURAL_DOCUMENTS_USED_FOR_GENERAL_PURPOSES"
-    subclass: List[ProceduralSubclass]
+    subclass: list[ProceduralSubclass]
 
 
 class DefaultContentPrediction(BaseModel):
-    """Class for a single class label prediction."""
+    """Content classification the LLM fills for a sample of a file.
 
-    label: Union[
-        TextContent,
-        AudioContent,
-        ImageContent,
-        VideoContent,
-        MultimediaContent,
-        Model3DContent,
-        ProceduralContent,
-    ]
+    The default ``classification_model`` in the cognify config, and the model
+    ``classify_files`` uses with ``use_llm=True``. ``label`` picks one
+    content family; its ``subclass`` list narrows it down.
+    """
+
+    label: (
+        TextContent
+        | AudioContent
+        | ImageContent
+        | VideoContent
+        | MultimediaContent
+        | Model3DContent
+        | ProceduralContent
+    )
 
 
 class SummarizedContent(BaseModel):
-    """Class for a single class label summary and description."""
+    """Bulleted memory record produced by chunk summarization."""
 
-    summary: str
-    description: str
+    summary: str = Field(
+        ...,
+        description=(
+            "One leading sentence stating what the input is about, "
+            "followed by a bulleted list of self-contained facts."
+        ),
+    )
+    description: str = Field("", description="Unused; kept for backwards compatibility.")
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _coerce_description(cls, value: Any) -> Any:
+        """Accept whatever a model puts in this field.
+
+        ``description`` is unused and kept only for backwards compatibility,
+        but it is still part of the schema handed to the LLM, so a model is
+        free to fill it. Smaller local models routinely answer with a list of
+        bullets instead of a string, and strict validation then fails the whole
+        structured-output call -- the adapter retries, exhausts, and an entire
+        cognify run dies on a field nothing reads. Observed nightly on the
+        llama-cpp suite:
+
+            ValidationError: 1 validation error for SummarizedContent
+            description
+              Input should be a valid string [type=string_type,
+              input_value=['Natural Language Proces...'], input_type=list]
+
+        Coerce instead of rejecting. ``summary`` -- the field that is actually
+        consumed -- keeps strict validation.
+        """
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple)):
+            return "\n".join(str(item) for item in value)
+        if not isinstance(value, str):
+            return str(value)
+        return value
 
 
 class SummarizedFunction(BaseModel):
     name: str
     description: str
-    inputs: Optional[List[str]] = None
-    outputs: Optional[List[str]] = None
-    decorators: Optional[List[str]] = None
+    inputs: list[str] | None = None
+    outputs: list[str] | None = None
+    decorators: list[str] | None = None
 
 
 class SummarizedClass(BaseModel):
     name: str
     description: str
-    methods: Optional[List[SummarizedFunction]] = None
-    decorators: Optional[List[str]] = None
+    methods: list[SummarizedFunction] | None = None
+    decorators: list[str] | None = None
 
 
 class SummarizedCode(BaseModel):
+    """Structured summary of one source file, filled by ``extract_code_summary``."""
+
     high_level_summary: str
-    key_features: List[str]
-    imports: List[str] = []
-    constants: List[str] = []
-    classes: List[SummarizedClass] = []
-    functions: List[SummarizedFunction] = []
-    workflow_description: Optional[str] = None
+    key_features: list[str]
+    imports: list[str] = []
+    constants: list[str] = []
+    classes: list[SummarizedClass] = []
+    functions: list[SummarizedFunction] = []
+    workflow_description: str | None = None
 
 
 class GraphDBType(Enum):
     NETWORKX = auto()
     NEO4J = auto()
+    LADYBUG = auto()
     KUZU = auto()
 
 
 # Models for representing different entities
 class Relationship(BaseModel):
     type: str
-    source: Optional[str] = None
-    target: Optional[str] = None
-    properties: Optional[Dict[str, Any]] = None
+    source: str | None = None
+    target: str | None = None
+    properties: dict[str, Any] | None = None
 
 
 class DocumentType(BaseModel):
@@ -324,15 +454,15 @@ class UserLocation(BaseModel):
 
 
 class UserProperties(BaseModel):
-    custom_properties: Optional[Dict[str, Any]] = None
-    location: Optional[UserLocation] = None
+    custom_properties: dict[str, Any] | None = None
+    location: UserLocation | None = None
 
 
 class DefaultGraphModel(BaseModel):
     node_id: str
     user_properties: UserProperties = UserProperties()
-    documents: List[Document] = []
-    default_fields: Optional[Dict[str, Any]] = {}
+    documents: list[Document] = []
+    default_fields: dict[str, Any] | None = {}
     default_relationship: Relationship = Relationship(type="has_properties")
 
 
@@ -344,4 +474,4 @@ class ChunkSummary(BaseModel):
 class ChunkSummaries(BaseModel):
     """Relevant summary and chunk id"""
 
-    summaries: List[ChunkSummary]
+    summaries: list[ChunkSummary]

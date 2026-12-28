@@ -1,10 +1,10 @@
-import os
 import asyncio
-import cognee
+import os
 import pathlib
-
-from cognee.infrastructure.databases.graph import get_graph_engine
 from collections import Counter
+
+import cognee
+from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
 
@@ -56,21 +56,14 @@ async def test_edge_ingestion():
     contains_edges = [edge for edge in graph[1] if edge[2] == "contains"]
     assert len(contains_edges) > 0, "Expected at least one contains edge for edge_text verification"
 
-    edge_properties = contains_edges[0][3]
-    assert "edge_text" in edge_properties, "Expected edge_text in edge properties"
-
-    edge_text = edge_properties["edge_text"]
-    assert "relationship_name: contains" in edge_text, (
-        f"Expected 'relationship_name: contains' in edge_text, got: {edge_text}"
-    )
-    assert "entity_name:" in edge_text, f"Expected 'entity_name:' in edge_text, got: {edge_text}"
-    assert "entity_description:" in edge_text, (
-        f"Expected 'entity_description:' in edge_text, got: {edge_text}"
-    )
-
     all_edge_texts = [
         edge[3].get("edge_text", "") for edge in contains_edges if "edge_text" in edge[3]
     ]
+    assert len(all_edge_texts) == len(contains_edges), "Expected edge_text in all contains edges"
+    assert all(text.strip() for text in all_edge_texts), (
+        f"Expected nonblank contains edge_text values: {all_edge_texts[:3]}"
+    )
+
     expected_entities = ["dave", "ana", "bob", "dexter", "apples", "cognee"]
     found_entity = any(
         any(entity in text.lower() for entity in expected_entities) for text in all_edge_texts
@@ -95,10 +88,14 @@ async def test_edge_ingestion():
         f"Number of made_from and is_part_of edges are not matching, found {edge_type_counts.get('made_from', 0)} made from and {edge_type_counts.get('is_part_of', 0)} is_part_of."
     )
 
-    "Tests whether we generate is_a for all entity that is contained by a chunk"
-    assert edge_type_counts.get("contains", 0) == edge_type_counts.get("is_a", 0), (
-        f"Number of contains and is_a edges are not matching, found {edge_type_counts.get('is_a', 0)} is_a and {edge_type_counts.get('is_part_of', 0)} contains."
-    )
+    # An entity can belong to several chunks, and contains can also connect other
+    # model types. Compare entity identities, not counts of two different relations.
+    entity_ids = {str(node_id) for node_id, props in graph[0] if props.get("type") == "Entity"}
+    contained_entities = {str(edge[1]) for edge in contains_edges} & entity_ids
+    typed_entities = {str(edge[0]) for edge in graph[1] if edge[2] == "is_a"}
+    assert contained_entities, "Expected contained Entity nodes"
+    missing_types = contained_entities - typed_entities
+    assert not missing_types, f"Contained entities missing is_a edges: {sorted(missing_types)}"
 
     found_edges = 0
     for entity_to_entity_edge in entity_to_entity_edges:

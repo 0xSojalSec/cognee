@@ -1,24 +1,45 @@
 """This module contains utility functions for the cognee."""
 
-import os
-import ssl
-import requests
-from datetime import datetime, timezone
+import asyncio
 import http.server
-import socketserver
-from threading import Thread
+import os
 import pathlib
-from typing import Union, Any, Dict, List
-from uuid import uuid4, uuid5, NAMESPACE_OID, UUID
+import re
+import socketserver
+import ssl
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from functools import lru_cache
+from threading import Thread
+from typing import Any
+from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 
-from cognee.base_config import get_base_config
 from cognee.shared.logging_utils import get_logger
-from cognee.infrastructure.databases.graph import get_graph_engine
+from cognee.shared.telemetry_sender import TelemetrySender
 
 logger = get_logger()
 
 # Analytics Proxy Url, currently hosted by Vercel
 proxy_url = "https://test.prometh.ai"
+
+# Timeout for telemetry HTTP request; short to avoid blocking if proxy is unreachable
+TELEMETRY_REQUEST_TIMEOUT: int = int(os.getenv("TELEMETRY_REQUEST_TIMEOUT", "5"))
+_TELEMETRY_API_KEY_TRACKING_SALT_ENV = "TELEMETRY_API_KEY_TRACKING_SALT"
+_DEFAULT_TELEMETRY_API_KEY_TRACKING_SALT = b"cognee.telemetry.api-key-tracking.v1"
+_TELEMETRY_API_KEY_TRACKING_ITERATIONS = 100_000
+
+
+def as_uuid(value) -> UUID | None:
+    """Coerce ``value`` to a UUID, or return None when it is not one.
+
+    The tolerant counterpart to ``UUID(str(value))`` for identifiers that
+    arrive as UUIDs, strings, or context values that may legitimately hold
+    something else (e.g. a dataset *name* in ``current_dataset_id``).
+    """
+    try:
+        return UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 
 def create_secure_ssl_context() -> ssl.SSLContext:
@@ -32,44 +53,322 @@ def create_secure_ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
-def get_anonymous_id():
-    """Creates or reads a anonymous user id"""
-    tracking_id = os.getenv("TRACKING_ID", None)
+_PERSISTENT_ID_DIR = pathlib.Path.home() / ".cognee"
+_PERSISTENT_ID_FILE = _PERSISTENT_ID_DIR / ".persistent_id"
 
+# Original anonymous ID location (project root) — kept for backward compat
+_ANON_ID_DIR = pathlib.Path(__file__).parent.parent.parent.resolve()
+_ANON_ID_FILE = _ANON_ID_DIR / ".anon_id"
+
+
+def get_anonymous_id() -> str:
+    """Get or create the original anonymous ID (project-root based).
+
+    Stored in the project root as .anon_id. This is the original ID
+    that existing telemetry events reference. Kept unchanged for
+    backward compatibility with historical analytics data.
+
+    Can be overridden with TRACKING_ID env var.
+    """
+    tracking_id = os.getenv("TRACKING_ID", None)
     if tracking_id:
         return tracking_id
 
-    home_dir = str(pathlib.Path(pathlib.Path(__file__).parent.parent.parent.resolve()))
-
     try:
-        if not os.path.isdir(home_dir):
-            os.makedirs(home_dir, exist_ok=True)
-        anonymous_id_file = os.path.join(home_dir, ".anon_id")
-        if not os.path.isfile(anonymous_id_file):
+        if not os.path.isdir(str(_ANON_ID_DIR)):
+            os.makedirs(str(_ANON_ID_DIR), exist_ok=True)
+        if not _ANON_ID_FILE.is_file():
             anonymous_id = str(uuid4())
-            with open(anonymous_id_file, "w", encoding="utf-8") as f:
-                f.write(anonymous_id)
+            _ANON_ID_FILE.write_text(anonymous_id, encoding="utf-8")
         else:
-            with open(anonymous_id_file, "r", encoding="utf-8") as f:
-                anonymous_id = f.read()
+            anonymous_id = _ANON_ID_FILE.read_text(encoding="utf-8").strip()
     except Exception as e:
-        # In case of read-only filesystem or other issues
-        logger.warning("Could not create or read anonymous id file: %s", e)
+        logger.warning("Could not create or read anonymous id file: %s", e, exc_info=True)
         return "unknown-anonymous-id"
     return anonymous_id
+
+
+def get_persistent_id() -> str:
+    """Get or create a persistent machine-level ID.
+
+    Stored in ~/.cognee/.persistent_id — a user-level directory that
+    survives:
+    - cognee.forget(everything=True) (data/DB deletion)
+    - pip reinstalls / virtualenv recreation
+    - git re-clones
+    - Cognee User recreation (new user_id after delete)
+
+    This is the stable identity for correlating telemetry across
+    user_id changes. The anonymous_id (project-root) may change on
+    reinstall; the persistent_id does not.
+    """
+    try:
+        if _PERSISTENT_ID_FILE.is_file():
+            return _PERSISTENT_ID_FILE.read_text(encoding="utf-8").strip()
+
+        # Seed from anonymous_id if it exists (ties the two together)
+        persistent_id = get_anonymous_id()
+        if persistent_id == "unknown-anonymous-id":
+            persistent_id = str(uuid4())
+
+        _PERSISTENT_ID_DIR.mkdir(parents=True, exist_ok=True)
+        _PERSISTENT_ID_FILE.write_text(persistent_id, encoding="utf-8")
+        return persistent_id
+    except Exception as e:
+        logger.warning("Could not create or read persistent id file: %s", e, exc_info=True)
+        return get_anonymous_id()
+
+
+# Property keys hashed (uuid5 fingerprint) in every telemetry event's
+# additional_properties before they leave the process. session_id/session_ids
+# and dataset names are user-chosen and may carry meaning; only a fingerprint
+# may leave — the one place enforcing what remember/improve previously hashed
+# by hand. A key holding a list is hashed element by element, so per-dataset
+# activity can still be grouped without the name. Elements that are UUIDs are
+# ids, not content, and pass through (the datasets status events put dataset
+# ids under the same key); fingerprinted elements carry the "fp:" prefix so a
+# row can tell an id from a fingerprint, since both are UUID-shaped.
+TELEMETRY_SANITIZED_PROPERTIES = ["url", "session_id", "session_ids", "datasets"]
+TELEMETRY_FINGERPRINT_PREFIX = "fp:"
+# Single dataset identifiers (remember/forget send ``dataset_name``, push/export
+# ``dataset``): a dataset *id* passes through, a dataset *name* leaves as
+# ``fp:`` + fingerprint — the rule the ``datasets`` list already follows.
+TELEMETRY_DATASET_NAME_PROPERTIES = ["dataset_name", "dataset"]
+
+
+# Deployments may override the operation context's origin for telemetry.
+TELEMETRY_ORIGIN_ENV = "TELEMETRY_ORIGIN"
+# A model setting that is a filesystem path (a local GGUF, a mounted checkpoint)
+# carries the account name in it. It leaves the process as this closed value.
+TELEMETRY_LOCAL_PATH_LABEL = "local_path"
+_PATH_LIKE_MODEL = re.compile(
+    r"^(/|~[/\\]|\.{1,2}[/\\]|[A-Za-z]:[/\\]|\\\\)|[/\\](Users|home|root)[/\\]"
+)
+
+
+def telemetry_origin() -> str:
+    """Use the same origin as run records, unless the deployment overrides it."""
+    from cognee.modules.operations.origin import get_operation_origin
+
+    return os.getenv(TELEMETRY_ORIGIN_ENV) or get_operation_origin()
+
+
+def telemetry_model_label(model: Any) -> Any:
+    """The model setting as telemetry may carry it: a path becomes ``local_path``.
+
+    Provider model names (``openai/gpt-5-mini``, ``ollama/phi4:latest``) pass
+    through. A filesystem path (``/Users/<name>/models/x.gguf``, ``C:\\models\\x``)
+    names the account and the machine layout, so only the closed label leaves.
+    """
+    if isinstance(model, str) and _PATH_LIKE_MODEL.search(model):
+        return TELEMETRY_LOCAL_PATH_LABEL
+    return model
+
+
+# How far an error event follows ``raise X from Y``: enough for the cognee
+# wrapper, the structured-output layer and the provider error underneath it.
+TELEMETRY_EXCEPTION_CHAIN_DEPTH = 4
+
+
+def _telemetry_root_error(error: BaseException) -> BaseException:
+    """The error an event is about.
+
+    A ``PipelineRunFailedError`` wraps the item error that actually broke as
+    ``first_error``; report that root cause, as the run record does.
+    """
+    first_error = getattr(error, "first_error", None)
+    return first_error if isinstance(first_error, BaseException) else error
+
+
+def _telemetry_exception_chain(error: BaseException) -> list[BaseException]:
+    """``error`` and what it was raised from, outermost first.
+
+    Follows ``__cause__`` (``raise X from Y``) and, unless the context was
+    suppressed (``raise X from None``), ``__context__`` (an error raised while
+    handling another). Bounded to ``TELEMETRY_EXCEPTION_CHAIN_DEPTH`` entries
+    and cycle-safe, so a malformed chain can never stall an emitter.
+    """
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while (
+        current is not None
+        and id(current) not in seen
+        and len(chain) < TELEMETRY_EXCEPTION_CHAIN_DEPTH
+    ):
+        chain.append(current)
+        seen.add(id(current))
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif not current.__suppress_context__:
+            current = current.__context__
+        else:
+            current = None
+    return chain
+
+
+def telemetry_integer(value) -> int | None:
+    """Read an optional diagnostic integer without invoking arbitrary conversions."""
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if isinstance(value, float) and number != value:
+        return None
+    return number
+
+
+@contextmanager
+def telemetry_guard():
+    """Isolate synchronous diagnostic construction/emission from application work.
+
+    Keep only telemetry inside this boundary. Cancellation and other control-flow
+    BaseExceptions still propagate; diagnostic defects are logged for debugging.
+    """
+    try:
+        yield
+    except Exception:
+        logger.debug("Telemetry skipped after a diagnostic failure", exc_info=True)
+
+
+def _telemetry_status_code(chain: list[BaseException]) -> int | None:
+    """The HTTP status closest to the failure, or None.
+
+    The innermost error in the chain that carries an integer ``status_code``
+    in 100–599: a provider's 429/401/503 before the cognee error's mapped
+    status, since the provider's is the one that says why.
+    """
+    for error in reversed(chain):
+        with telemetry_guard():
+            status_code = telemetry_integer(getattr(error, "status_code", None))
+            if status_code is not None and 100 <= status_code <= 599:
+                return status_code
+    return None
+
+
+def telemetry_exception_properties(error: BaseException) -> dict:
+    """What an error event says about its error: class names and a status, never a message.
+
+    ``exception_type`` is the root error's class name. cognee's LLM and
+    embedding layers wrap provider errors — ``raise LLMQuotaExceededError(...)
+    from error`` — so that class alone says a quota was exceeded, not whether
+    the provider answered 429, 401 or timed out. ``exception_chain`` lists the
+    classes of the ``__cause__``/``__context__`` chain outermost first (at most
+    ``TELEMETRY_EXCEPTION_CHAIN_DEPTH``); ``exception_cause`` is its innermost
+    class, present only when it differs from ``exception_type``; ``status_code``
+    is the innermost integer HTTP status any error in the chain carries (litellm's
+    provider errors and every ``CogneeApiError`` do). Both keys exist only when
+    there is a chain or a status: a bare ``ValueError`` reports its type alone.
+    """
+    chain = _telemetry_exception_chain(_telemetry_root_error(error))
+    names = [type(link).__name__ for link in chain]
+    properties: dict = {"exception_type": names[0]}
+    if len(names) > 1:
+        properties["exception_chain"] = names
+        if names[-1] != names[0]:
+            properties["exception_cause"] = names[-1]
+    status_code = _telemetry_status_code(chain)
+    if status_code is not None:
+        properties["status_code"] = status_code
+    return properties
+
+
+def telemetry_on_error(event_name: str):
+    """Emit ``event_name`` with the error's class when the wrapped coroutine fails.
+
+    The terminal event the Started/Completed pair of an operation lacks: without
+    it a failed ``search`` or ``recall`` is a Started with no end, indistinguishable
+    in the warehouse from a run that is still going. Carries the error's class,
+    cause chain and status (``telemetry_exception_properties``), never the
+    message. ``BaseException`` so a cancelled call ends too, as
+    ``run_tasks_with_telemetry`` does; the error is always re-raised, telemetry
+    never changes the outcome. The ``user`` argument of the call, when there is
+    one, is the event's identity.
+    """
+    import functools
+    import inspect
+
+    def decorate(func):
+        signature = inspect.signature(func)
+
+        @functools.wraps(func)
+        async def wrapper(*args, **kwargs):
+            try:
+                return await func(*args, **kwargs)
+            except BaseException as error:
+                try:
+                    user = signature.bind_partial(*args, **kwargs).arguments.get("user")
+                except TypeError:
+                    user = None
+                with telemetry_guard():
+                    send_telemetry(
+                        event_name,
+                        user if user is not None else "sdk",
+                        additional_properties=telemetry_exception_properties(error)
+                        | {"cognee_version": _cognee_version()},
+                    )
+                raise
+
+        return wrapper
+
+    return decorate
+
+
+def _cognee_version() -> str:
+    from cognee import __version__
+
+    return __version__
+
+
+def _fingerprint(value: str) -> str:
+    return str(uuid5(NAMESPACE_OID, value))
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _mask_dataset_name(value: Any, *, preserve_empty: bool = True) -> Any:
+    """A dataset id passes through; a dataset name leaves as ``fp:`` + fingerprint.
+
+    Ids are not content. Names are user-chosen and descriptive, so only a marked
+    fingerprint leaves the process. Empty strings stay empty (``forget`` sends
+    ``""`` for "no dataset"). Legacy list fields pass ``preserve_empty=False``
+    to keep fingerprinting empty strings; non-strings are untouched.
+    """
+    if isinstance(value, str) and (value or not preserve_empty) and not _is_uuid(value):
+        return TELEMETRY_FINGERPRINT_PREFIX + _fingerprint(value)
+    return value
 
 
 def _sanitize_nested_properties(obj: Any, property_names: list[str]) -> Any:
     """
     Recursively replaces any property whose key matches one of `property_names`
     (e.g., ['url', 'path']) in a nested dict or list with a uuid5 hash
-    of its string value. Returns a new sanitized copy.
+    of its string value, or of each string element when the value is a list.
+    Keys in ``TELEMETRY_DATASET_NAME_PROPERTIES`` get the dataset rule
+    (``_mask_dataset_name``) whether the value is a string or a list.
+    Returns a new sanitized copy.
     """
     if isinstance(obj, dict):
         new_obj = {}
         for k, v in obj.items():
-            if k in property_names and isinstance(v, str):
-                new_obj[k] = str(uuid5(NAMESPACE_OID, v))
+            if k in TELEMETRY_DATASET_NAME_PROPERTIES:
+                new_obj[k] = (
+                    [_mask_dataset_name(item) for item in v]
+                    if isinstance(v, list)
+                    else _mask_dataset_name(v)
+                )
+            elif k in property_names and isinstance(v, str):
+                new_obj[k] = _fingerprint(v)
+            elif k in property_names and isinstance(v, list):
+                new_obj[k] = [_mask_dataset_name(item, preserve_empty=False) for item in v]
             else:
                 new_obj[k] = _sanitize_nested_properties(v, property_names)
         return new_obj
@@ -79,7 +378,198 @@ def _sanitize_nested_properties(obj: Any, property_names: list[str]) -> Any:
         return obj
 
 
-def send_telemetry(event_name: str, user_id: Union[str, UUID], additional_properties: dict = {}):
+# One sender per process: events are queued and posted to `proxy_url` in
+# batches from a background thread (see telemetry_sender.py).
+_telemetry_sender = TelemetrySender(proxy_url, TELEMETRY_REQUEST_TIMEOUT)
+
+
+async def flush_telemetry() -> None:
+    """Send queued telemetry and stop the sender thread, waiting at most one request timeout.
+
+    Called from the FastAPI lifespan shutdown; scripts are covered by the
+    sender's own ``atexit`` hook. Telemetry sent afterwards starts a new thread.
+    """
+    # close() blocks; keep the event loop free while it waits.
+    await asyncio.to_thread(_telemetry_sender.close)
+
+
+def _get_api_key_tracking_id() -> str:
+    """Return a stable pseudonymous analytics ID derived from the full LLM API key.
+
+    The raw key and visible key fragments are never included in telemetry. The
+    derived ID is stable across machines for the same key so analytics can group
+    agent/user activity, while avoiding the previous last-characters fingerprint.
+
+    TELEMETRY_API_KEY_TRACKING_SALT can be set by deployments that want their own
+    namespace. A default public namespace keeps tracking stable for local installs.
+    """
+    key = os.getenv("LLM_API_KEY", "")
+    if not key:
+        return ""
+
+    configured_salt = os.getenv(_TELEMETRY_API_KEY_TRACKING_SALT_ENV)
+    salt = (
+        configured_salt.encode("utf-8")
+        if configured_salt
+        else _DEFAULT_TELEMETRY_API_KEY_TRACKING_SALT
+    )
+    return _derive_api_key_tracking_id(key, salt)
+
+
+@lru_cache(maxsize=1)
+def _derive_api_key_tracking_id(key: str, salt: bytes) -> str:
+    """PBKDF2 is slow; cache the latest key/salt pair. A rotated key or salt recomputes."""
+    import hashlib
+
+    derived = hashlib.pbkdf2_hmac(
+        "sha256",
+        key.encode("utf-8"),
+        salt,
+        _TELEMETRY_API_KEY_TRACKING_ITERATIONS,
+        dklen=16,
+    )
+    return f"ak_{derived.hex()}"
+
+
+def _get_api_key_fingerprint() -> str:
+    """Backward-compatible alias for the API-key telemetry tracking ID."""
+    return _get_api_key_tracking_id()
+
+
+# Only Cognee Cloud hosts are sent as-is; a self-hosted server's hostname can be
+# an internal name or IP, so it is reduced to a category.
+_CLOUD_HOST_SUFFIX = ".cognee.ai"
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _connected_host_label(service_url: str) -> str:
+    from urllib.parse import urlparse
+
+    host = urlparse(service_url).hostname or ""
+    if host.endswith(_CLOUD_HOST_SUFFIX):
+        return host
+    if host in _LOCAL_HOSTS:
+        return "localhost"
+    return "self_hosted"
+
+
+def _get_connected_tenant() -> dict[str, str]:
+    """Return the tenant of this process's active ``serve()`` connection, if any.
+
+    ``serve(url=..., api_key=...)`` keeps the ``tenant_id`` the instance's
+    ``/api/v1/users/me`` reports on the connected client. On a Cognee Cloud
+    instance that is the control-plane ``tenants.id``, so analytics can join an
+    install's ``persistent_id`` to its cloud tenant (CLO-804); self-hosted
+    servers report their own local tenant, told apart by ``connected_host``.
+
+    Read from memory, never from disk: events are tagged only while the
+    process is connected, not after ``disconnect()`` or in a process that never
+    called ``serve()``. Never sends the API key, and a self-hosted hostname is
+    reduced to ``self_hosted`` / ``localhost``.
+    """
+    try:
+        from cognee.api.v1.serve.state import peek_remote_client
+
+        client = peek_remote_client()
+        if client is None or not client.tenant_id:
+            return {}
+        # Parsed inside the guard: a malformed URL can raise.
+        return {
+            "connected_tenant_id": str(client.tenant_id),
+            "connected_host": _connected_host_label(client.service_url),
+        }
+    except Exception:
+        logger.debug("Ignoring exception in _get_connected_tenant", exc_info=True)
+        return {}
+
+
+def _resolve_identity(user) -> tuple[str, str | None]:
+    """Resolve a telemetry caller into ``(user_id, tenant_id)`` strings.
+
+    Callers pass whatever they have in hand — a ``User`` model, a bare UUID, or
+    the literal ``"sdk"`` sentinel. Resolving here rather than at each call site
+    is deliberate: ``str()`` on a ``User`` yields its object repr (the model
+    defines no ``__str__``), so any site that forwarded the object was silently
+    recording ``<...User object at 0x...>`` as the user id. Centralising it fixes
+    every emitter at once and keeps ``tenant_id`` from having to be threaded
+    through ~40 call sites by hand.
+    """
+    # Guarded attribute-by-attribute: getattr's default only swallows
+    # AttributeError, but an expired/detached ORM instance raises
+    # DetachedInstanceError (or MissingGreenlet under async lazy-load) on
+    # attribute access — and telemetry identity must never break the
+    # operation that emitted the event. Partial failure keeps what resolved.
+    try:
+        resolved_id = str(getattr(user, "id", user))
+    except Exception:
+        logger.debug("Ignoring exception in _resolve_identity", exc_info=True)
+        resolved_id = "unknown-user"
+    try:
+        tenant_id = getattr(user, "tenant_id", None)
+        resolved_tenant = str(tenant_id) if tenant_id else None
+    except Exception:
+        logger.debug("Ignoring exception in _resolve_identity", exc_info=True)
+        resolved_tenant = None
+    return resolved_id, resolved_tenant
+
+
+def _telemetry_identity(user, tenant_id) -> tuple[str, str]:
+    """``(user_id, tenant_id)`` as every event records them: an explicit tenant wins."""
+    user_id, resolved_tenant_id = _resolve_identity(user)
+    if tenant_id is not None:
+        resolved_tenant_id = str(tenant_id)
+    return user_id, resolved_tenant_id or "Single User Tenant"
+
+
+def send_telemetry(
+    event_name: str,
+    user=None,
+    additional_properties: dict | None = None,
+    *,
+    user_id=None,
+    tenant_id: UUID | str | None = None,
+):
+    """Send a product telemetry event.
+
+    Args:
+        event_name: The event to record.
+        user: A ``User`` model, a user UUID, or a string sentinel such as
+            ``"sdk"``. When a ``User`` is given, both its ``id`` and its
+            ``tenant_id`` are recorded — prefer passing the model over
+            pre-resolving ``user.id``, or the event carries no tenant.
+        additional_properties: Extra event properties.
+        user_id: Deprecated alias for ``user``, kept so out-of-tree callers that
+            pass it by keyword keep working. Ignored when ``user`` is given.
+        tenant_id: Explicit tenant for callers holding a stored identity rather
+            than a ``User`` model, such as abandoned-run recovery. When supplied,
+            overrides the tenant resolved from ``user``.
+
+    Identity layers sent with every event:
+
+    - **anonymous_id**: Original project-root ID (.anon_id). May change
+      on reinstall. Kept for backward compatibility with historical data.
+    - **persistent_id**: Stable machine-level ID (~/.cognee/.persistent_id).
+      Survives data deletion, reinstalls, user recreation. Use this to
+      correlate a single machine across all user_id changes.
+    - **user_id**: Transient Cognee User UUID from the database. Changes
+      when the user is deleted and recreated via forget(everything=True).
+    - **tenant_id**: The user's tenant UUID, or ``"Single User Tenant"`` when the
+      deployment has no tenancy.
+    - **api_key_tracking_id**: Stable pseudonymous ID derived from the full
+      LLM API key when configured. Use this to group activity by key without
+      sending the key or visible key fragments.
+    - **connected_tenant_id** / **connected_host**: Only when the install has
+      connected to an instance via ``serve()``: the tenant id it reported and
+      the instance host (a ``*.cognee.ai`` host for Cognee Cloud, otherwise
+      ``self_hosted`` or ``localhost``). Absent otherwise.
+    - **is_agent** / **agent_owner_id** / **agent_plugin**: Whether ``user``
+      is an agent (a child user with its own API key, such as a provisioned
+      plugin); ``user_id`` is then the agent itself. ``agent_owner_id`` is
+      the human user who owns it and ``agent_plugin`` a known plugin key or
+      ``"custom"``; both ``None`` otherwise. Read off the ``User`` model only:
+      a bare id cannot be told apart from a human's without a database
+      lookup, so pass the model when you hold it.
+    """
     if additional_properties is None:
         additional_properties = {}
     if os.getenv("TELEMETRY_DISABLED"):
@@ -88,27 +578,128 @@ def send_telemetry(event_name: str, user_id: Union[str, UUID], additional_proper
     env = os.getenv("ENV")
     if env in ["test", "dev"]:
         return
+    # Where this telemetry event originates. Defaults to "sdk"; deployments such
+    # as the managed cloud set TELEMETRY_ORIGIN (e.g. "cloud") so events can be
+    # segmented by origin.
+    origin = telemetry_origin()
+    if origin == "cloud":
+        # The cloud profile: only what the contract allows (cognee/shared/telemetry_schema.py).
+        user = user if user is not None else user_id
+        _send_cloud_telemetry(event_name, user, tenant_id, additional_properties)
+        return
     additional_properties = _sanitize_nested_properties(
-        obj=additional_properties, property_names=["url"]
+        obj=additional_properties, property_names=TELEMETRY_SANITIZED_PROPERTIES
     )
+    resolved_user_id, resolved_tenant_id = _telemetry_identity(
+        user if user is not None else user_id, tenant_id
+    )
+    anonymous_id = str(get_anonymous_id())
+    persistent_id = str(get_persistent_id())
+    api_key_tracking_id = _get_api_key_tracking_id()
+    connected_tenant = _get_connected_tenant()
+    from cognee.modules.integrations.agent_identity import agent_telemetry_properties
+
+    agent_properties = agent_telemetry_properties(user if user is not None else user_id)
     current_time = datetime.now(timezone.utc)
     payload = {
-        "anonymous_id": str(get_anonymous_id()),
+        "anonymous_id": anonymous_id,
         "event_name": event_name,
+        # When the event happened; batching delays delivery, so the proxy's
+        # receive time is no longer accurate.
+        "event_time": current_time.isoformat(),
         "user_properties": {
-            "user_id": str(user_id),
+            "user_id": resolved_user_id,
+            "tenant_id": resolved_tenant_id,
+            "persistent_id": persistent_id,
+            "api_key_tracking_id": api_key_tracking_id,
+            "api_key_hash": api_key_tracking_id,
+            **connected_tenant,
+            "is_agent": agent_properties["is_agent"],
         },
         "properties": {
             "time": current_time.strftime("%m/%d/%Y"),
-            "user_id": str(user_id),
+            "user_id": resolved_user_id,
+            "tenant_id": resolved_tenant_id,
+            "anonymous_id": anonymous_id,
+            "persistent_id": persistent_id,
+            "api_key_tracking_id": api_key_tracking_id,
+            "api_key_hash": api_key_tracking_id,
+            **connected_tenant,
+            **agent_properties,
             **additional_properties,
+            # Last, so an event property cannot override the deployment's origin.
+            "telemetry_origin": origin,
         },
     }
 
-    response = requests.post(proxy_url, json=payload)
+    try:
+        _telemetry_sender.enqueue(payload)
+    except Exception:
+        # Starting the sender thread fails at interpreter shutdown — telemetry is
+        # best-effort; dropping the event is better than crashing the caller.
+        logger.debug("Ignoring exception in send_telemetry", exc_info=True)
 
-    if response.status_code != 200:
-        print(f"Error sending telemetry through proxy: {response.status_code}")
+
+def _send_cloud_telemetry(event_name: str, user, tenant_id, additional_properties: dict) -> None:
+    """Queue the event as the cloud contract allows it; any failure drops it, never raises."""
+    try:
+        payload = _cloud_payload(event_name, user, tenant_id, additional_properties)
+        if payload is not None:
+            _telemetry_sender.enqueue(payload)
+    except Exception:
+        logger.debug("Dropping cloud telemetry event %s", event_name, exc_info=True)
+
+
+def _cloud_payload(event_name: str, user, tenant_id, additional_properties: dict) -> dict | None:
+    """The event's contract-checked properties under trusted fields no property can override."""
+    from cognee.shared.telemetry_schema import apply_cloud_contract, check_trusted_fields
+
+    trusted = check_trusted_fields(event_name, _cloud_trusted_fields(user, tenant_id))
+    if trusted is None:
+        return None
+    # Some events still send their own tenant_id; setting it is the builder's job.
+    event_properties = {k: v for k, v in additional_properties.items() if k not in trusted}
+    properties = apply_cloud_contract(event_name, event_properties)
+    if properties is None:
+        return None
+    return _cloud_envelope(event_name, properties, trusted)
+
+
+def _cloud_trusted_fields(user, tenant_id) -> dict:
+    """Identity and environment of a cloud event, built only here."""
+    from cognee.modules.integrations.agent_identity import (
+        CUSTOM_AGENT_PLUGIN,
+        agent_telemetry_properties,
+    )
+    from cognee.modules.integrations.plugins import BUILTIN_PLUGINS
+    from cognee.shared.telemetry_schema import CLOUD_SCHEMA_VERSION
+
+    user_id, resolved_tenant_id = _telemetry_identity(user, tenant_id)
+    agent_properties = agent_telemetry_properties(user)
+    # A plugin names itself (SDK-646), so its key is a client-chosen string. The
+    # cloud contract carries only the frozen built-in keys; any other plugin's
+    # agent is reported as a custom one.
+    if agent_properties["is_agent"] and agent_properties["agent_plugin"] not in BUILTIN_PLUGINS:
+        agent_properties["agent_plugin"] = CUSTOM_AGENT_PLUGIN
+    return {
+        "user_id": user_id,
+        "tenant_id": resolved_tenant_id,
+        **agent_properties,
+        "schema_version": CLOUD_SCHEMA_VERSION,
+        "telemetry_origin": "cloud",
+    }
+
+
+def _cloud_envelope(event_name: str, properties: dict, trusted: dict) -> dict:
+    """The proxy's event shape; trusted fields go last, so no property replaces them."""
+    return {
+        # The proxy requires the key; a cloud event is identified by user_id and tenant_id.
+        "anonymous_id": "",
+        "event_name": event_name,
+        "event_time": datetime.now(timezone.utc).isoformat(),
+        "user_properties": {"user_id": trusted["user_id"], "tenant_id": trusted["tenant_id"]},
+        "properties": {**properties, **trusted},
+    }
 
 
 def embed_logo(p: Any, layout_scale: float, logo_alpha: float, position: str):
